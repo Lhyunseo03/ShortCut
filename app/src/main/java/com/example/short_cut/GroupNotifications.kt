@@ -31,7 +31,8 @@ internal object GroupNotifications {
     val KNOWN_TYPES = setOf(
         "GROUP_ALERT", "NUDGE", "PROPOSAL", "VOTE_RESULT", "LIMIT_APPLIED",
         "MEMBER_JOINED", "MEMBER_LEFT", "MEMBER_LOGOUT",
-        "POINTS_AWARDED", "WEEK_RESULT"
+        "POINTS_AWARDED", "WEEK_RESULT",
+        "GIFT_BOUGHT", "GIFT_RECEIVED"
     )
 
     fun show(ctx: Context, type: String, data: Map<String, String>) {
@@ -47,6 +48,7 @@ internal object GroupNotifications {
             "NUDGE" -> CH_NUDGE to "$groupName · 구성원 알림"
             "PROPOSAL", "VOTE_RESULT", "LIMIT_APPLIED" -> CH_VOTE to "$groupName · 한도 투표"
             "POINTS_AWARDED", "WEEK_RESULT" -> CH_POINTS to "$groupName · 포인트"
+            "GIFT_BOUGHT", "GIFT_RECEIVED" -> CH_POINTS to "$groupName · 선물"
             else -> CH_MEMBER to groupName
         }
         val title = data["title"].orEmpty().ifBlank { defaultTitle }
@@ -61,10 +63,15 @@ internal object GroupNotifications {
                 "MEMBER_LEFT" -> "구성원이 나갔어요"
                 "MEMBER_LOGOUT" -> "구성원이 로그아웃했어요"
                 // 서버가 delta / myRank / myPoints 를 data 로 주면 숫자까지 (POINTS_API.md §5)
-                "POINTS_AWARDED" -> "어제 가장 적게 봤어요" + (data["delta"]?.toIntOrNull()?.let { " · +${it}점" } ?: ". 벌금통을 받았어요")
+                "POINTS_AWARDED" -> "어제 가장 적게 봤어요" + (data["delta"]?.toIntOrNull()?.let { " · +${it}점" } ?: ". 벌금통을 받았어요") +
+                    (data["savedPoints"]?.toIntOrNull()?.let { " · 적립 ${it}점" } ?: "")
                 "WEEK_RESULT" -> "지난주 결과가 나왔어요" +
                     (data["myRank"]?.toIntOrNull()?.let { r -> " · 나 ${r}위" + (data["myPoints"]?.toIntOrNull()?.let { " ${it}점" } ?: "") } ?: "") +
                     ". 새 주는 1,000점에서 시작해요"
+                // 선물 (POINTS_API.md §11-5) — data 의 buyerNickname / giftName 이 있으면 문구에 씀
+                "GIFT_BOUGHT" -> (data["buyerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "구성원이 ") +
+                    (data["giftName"]?.takeIf { it.isNotBlank() }?.let { "'$it' 선물을 " } ?: "내 선물을 ") + "가져갔어요. 전달해 주세요"
+                "GIFT_RECEIVED" -> (data["buyerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "구성원이 ") + "선물을 받았다고 확인했어요"
                 else -> ""
             }
         }

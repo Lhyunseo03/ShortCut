@@ -435,6 +435,7 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
                     if (info.group.voteThreshold > 0) InfoRow("찬성률", "${info.group.voteThreshold}%")
                     InfoRow("인원", "${info.group.memberCount}/${info.group.maxMembers}")
                     if (info.isFull) Text("정원이 찼어요", fontSize = 13.sp, color = OverRed)
+                    if (info.giftRequired) Text("이 그룹은 선물을 걸어야 참가해요", fontSize = 13.sp, color = Color(0xFF1565C0))
                 }
                 error?.let { Text(it, fontSize = 13.sp, color = OverRed) }
             }
@@ -611,6 +612,8 @@ private fun GroupDetailScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var detail by remember { mutableStateOf<GroupDetail?>(null) }
+    // 선물 목록 (POINTS_API.md §11). null = 서버 미구현 또는 아직 못 받음 → 선물 카드를 안 그린다
+    var gifts by remember { mutableStateOf<List<GroupGift>?>(null) }
     // 내 로컬 카운트 — 서버가 구성원별 카운트를 아직 안 채워 줄 때(랭킹은 서버 3단계) 내 행만이라도 홈 탭과 같게
     var myLocalToday by remember { mutableIntStateOf(0) }
     var myLocalHour by remember { mutableIntStateOf(0) }
@@ -651,6 +654,8 @@ private fun GroupDetailScreen(
         error = res.error
         loading = false
         if (res.value == null) return@LaunchedEffect
+        // 선물 목록 — 화면에 들어올 때와 등록·구매·받았어요 직후(reloadKey)에만 받는다 (30초 루프에는 안 넣음)
+        gifts = fetchGifts(groupId)
 
         // 30초마다 카운트 새로고침. 구성원 구성(가입·탈퇴)이 바뀌었으면 전체를 다시 받는다.
         // 화면을 떠나면 LaunchedEffect 가 취소되며 같이 멈춘다.
@@ -678,6 +683,7 @@ private fun GroupDetailScreen(
                     // status 응답엔 닉네임·대기·수상 여부가 없을 수 있으므로 기존 값 유지
                     byId[m.userId]?.let { f ->
                         f.copy(nickname = m.nickname, points = f.points ?: m.points, waiting = f.waiting || m.waiting, eligible = f.eligible ?: m.eligible,
+                            savedPoints = f.savedPoints ?: m.savedPoints, giftRegistered = f.giftRegistered ?: m.giftRegistered,
                             ineligibleReasons = f.ineligibleReasons.ifEmpty { m.ineligibleReasons })
                     } ?: m
                 }
@@ -718,6 +724,8 @@ private fun GroupDetailScreen(
                     val myId = context.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE).getString("userId", null)
                     // 이번 주 포인트 · 벌금통 · 지난주 결과 — 서버가 주기 전엔 안 그린다
                     PointsCard(g, d.members, myId)
+                    // 선물 — 적립 포인트로 사는 그룹원 선물. 서버가 /gifts 를 주기 전엔 안 그린다
+                    gifts?.let { list -> GiftCard(g.groupId, d.members, myId, list, onChanged = { reloadKey++ }) }
 
                     HorizontalDivider(color = Color(0xFFEEEEEE))
                     SectionTitle("오늘 순위")
@@ -896,7 +904,7 @@ private fun MemberRow(
                 )
                 // 이번 주 점수 — 대기 중이면 "다음 주부터", 서버가 안 주면 빈 줄 없이
                 when {
-                    member.waiting -> Text("다음 주부터", fontSize = 11.sp, color = Color(0xFF1565C0))
+                    member.waiting -> Text(if (member.giftRegistered == false) "선물 걸면 참가" else "다음 주부터", fontSize = 11.sp, color = Color(0xFF1565C0))
                     member.points != null -> Text("${member.points}점", fontSize = 12.sp, color = SubInk)
                 }
             }
@@ -905,14 +913,14 @@ private fun MemberRow(
 }
 
 // ── 이번 주 포인트 카드 (POINTS_API.md §2-1) ─────────────────────────────────
-// 벌금통(오늘 · 이월) · 내 점수와 순위 · 지난주 1등(연속 주) · 지난주 내 순위. 서버가 아무것도 안 주면 그리지 않는다.
+// 벌금통(오늘 · 이월) · 내 점수와 순위 · 내 적립 포인트 · 지난주 1등(연속 주) · 지난주 내 순위. 서버가 아무것도 안 주면 그리지 않는다.
 @Composable
 private fun PointsCard(g: GroupSummary, members: List<GroupMember>, myId: String?) {
     val pot = g.pot
     val last = g.lastWeek
     val ranked = members.filter { it.points != null }.sortedByDescending { it.points }
-    if (pot == null && last == null && ranked.isEmpty()) return
     val me = members.firstOrNull { it.userId == myId }
+    if (pot == null && last == null && ranked.isEmpty() && me?.savedPoints == null) return
     Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = CardBg) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -926,10 +934,20 @@ private fun PointsCard(g: GroupSummary, members: List<GroupMember>, myId: String
                 }
             }
             when {
-                me?.waiting == true -> Text("다음 주 월요일부터 참가", fontSize = 12.sp, color = Color(0xFF1565C0))
+                me?.waiting == true -> Text(
+                    if (me.giftRegistered == false) "선물을 걸면 다음 주 월요일부터 참가" else "다음 주 월요일부터 참가",
+                    fontSize = 12.sp, color = Color(0xFF1565C0)
+                )
                 me?.points != null -> {
                     val rank = ranked.indexOfFirst { it.userId == me.userId } + 1
                     Text("내 점수 ${me.points}점" + (if (rank > 0) " · ${rank}위 / ${ranked.size}명" else ""), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                }
+            }
+            // 적립 포인트 — 지금까지 받은 벌금통 누적. 주간 점수와 달리 월요일에 지워지지 않는다 (POINTS_API.md §2-4)
+            me?.savedPoints?.let { saved ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("적립 포인트 ${saved}점", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1565C0))
+                    Text("받은 벌금통이 쌓여요", fontSize = 11.sp, color = SubInk)
                 }
             }
             if (last != null) {

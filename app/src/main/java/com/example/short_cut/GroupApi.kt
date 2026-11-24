@@ -53,6 +53,7 @@ internal data class GroupSummary(
     // 포인트 (서버 미구현이면 전부 null/false → 화면에 안 그림)
     val myPoints: Int? = null,          // GET /groups: 이번 주 내 점수
     val myWaiting: Boolean = false,     // GET /groups: myPoints 키가 있는데 null = 대기 중
+    val mySavedPoints: Int? = null,     // GET /groups: 이 그룹에서 내가 지금까지 받은 벌금통 누적 (월요일에도 안 지워짐)
     val pot: GroupPot? = null,
     val lastWeek: LastWeek? = null,
     val weekStart: String? = null
@@ -74,6 +75,8 @@ internal data class GroupMember(
     val permissionsOk: Boolean? = null,   // 로그인 기기 중 권한 꺼진 게 있으면 false (G11). 모르면 null
     val points: Int? = null,              // 이번 주 점수. 대기 중이거나 서버 미구현이면 null
     val waiting: Boolean = false,         // 주중 가입 → 다음 월요일부터 참가
+    val savedPoints: Int? = null,         // 적립 포인트 — 받은 벌금통 누적. 주간 리셋과 무관. 서버 미구현이면 null
+    val giftRegistered: Boolean? = null,  // 선물을 한 번이라도 걸었는지 (§11). 안 걸면 월요일이 지나도 대기. 모르면 null
     val eligible: Boolean? = null,        // 오늘 수상 가능한지 (false = 로그아웃·권한 꺼짐·heartbeat 공백). 모르면 null
     val ineligibleReasons: List<String> = emptyList()   // 서버 11/6: logout / permissions / gap
 )
@@ -81,7 +84,8 @@ internal data class GroupMember(
 internal data class GroupList(val groups: List<GroupSummary>, val maxGroups: Int)
 internal data class GroupDetail(val summary: GroupSummary, val members: List<GroupMember>)
 // isFull: 정원이 찼는지 (GET /invites/{code} 미리보기). 미리보기는 이름·설명·인원만 오고 한도·찬성률은 없을 수 있다.
-internal data class InviteInfo(val code: String, val expiresAt: Long?, val group: GroupSummary, val isFull: Boolean = false)
+// giftRequired: 이 그룹은 선물을 걸어야 참가로 넘어간다 (§11) — 가입 안내창에 한 줄 띄움
+internal data class InviteInfo(val code: String, val expiresAt: Long?, val group: GroupSummary, val isFull: Boolean = false, val giftRequired: Boolean = false)
 
 // 성공이면 value, 실패면 사용자에게 보여 줄 error 문구.
 internal data class GroupResult<T>(val value: T?, val error: String?)
@@ -130,6 +134,7 @@ private fun parseSummary(raw: JSONObject): GroupSummary {
         pendingEffectiveAt = o.optJSONObject("pendingGoal")?.optLongOrNull("effectiveAt"),
         myPoints = if (o.has("myPoints") && !o.isNull("myPoints")) o.optInt("myPoints") else null,
         myWaiting = o.has("myPoints") && o.isNull("myPoints"),
+        mySavedPoints = if (o.has("mySavedPoints") && !o.isNull("mySavedPoints")) o.optInt("mySavedPoints") else null,
         pot = parsePot(raw.optJSONObject("pot") ?: o.optJSONObject("pot")),
         lastWeek = parseLastWeek(raw.optJSONObject("lastWeek") ?: o.optJSONObject("lastWeek")),
         weekStart = raw.str("weekStart").ifBlank { o.str("weekStart") }.takeIf { it.isNotBlank() }
@@ -171,6 +176,8 @@ private fun parseMembers(o: JSONObject): List<GroupMember> {
             permissionsOk = if (m.has("permissionsOk") && !m.isNull("permissionsOk")) m.optBoolean("permissionsOk") else null,
             points = if (m.has("points") && !m.isNull("points")) m.optInt("points") else null,
             waiting = m.optBoolean("waiting", false),
+            savedPoints = if (m.has("savedPoints") && !m.isNull("savedPoints")) m.optInt("savedPoints") else null,
+            giftRegistered = if (m.has("giftRegistered") && !m.isNull("giftRegistered")) m.optBoolean("giftRegistered") else null,
             eligible = if (m.has("eligible") && !m.isNull("eligible")) m.optBoolean("eligible") else null,
             ineligibleReasons = m.optJSONArray("ineligibleReasons")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
         )
@@ -234,7 +241,8 @@ internal suspend fun fetchInvite(code: String): GroupResult<InviteInfo> {
     val g = parseSummary(json)
     val full = json.optBoolean("isFull", false) || (json.optJSONObject("group")?.optBoolean("isFull", false) ?: false) ||
         (g.maxMembers > 0 && g.memberCount >= g.maxMembers)
-    return GroupResult(InviteInfo(code, json.optLongOrNull("expiresAt"), g, full), null)
+    val giftRequired = json.optBoolean("giftRequired", false) || (json.optJSONObject("group")?.optBoolean("giftRequired", false) ?: false)
+    return GroupResult(InviteInfo(code, json.optLongOrNull("expiresAt"), g, full, giftRequired), null)
 }
 
 // 가입 결과 — alreadyMember: 서버가 200(이미 멤버)을 준 경우. 새로 가입하면 201.
@@ -283,8 +291,8 @@ internal suspend fun leaveGroup(groupId: String): GroupResult<Unit> {
 //  POST /groups/{gid}/alerts  ← { alertId, type: "daily"|"hourly", count, stage, at }   → { status, points, delta }
 //       alertId = 앱 UUID (재전송에도 같은 값 → 서버가 중복 제거). stage = 팝업 단계값(한도, +10/+100 …). at = 팝업 시각 ms
 //       실패(네트워크·5xx)하면 prefs 큐에 두고 다음 /sync 때 재전송 (flushPendingGroupAlerts)
-//  GET  /groups          각 그룹에 myPoints (null = 대기 중 → 다음 월요일부터 참가)
-//  GET  /groups/{gid}    members[].points|waiting|eligible, pot { today, carried, settlesAt },
+//  GET  /groups          각 그룹에 myPoints (null = 대기 중 → 다음 월요일부터 참가), mySavedPoints (적립 포인트)
+//  GET  /groups/{gid}    members[].points|waiting|eligible|savedPoints, pot { today, carried, settlesAt },
 //                        lastWeek { weekStart, ranking: [ { userId, nickname, points, streak? } ] } | null, weekStart
 //  GET  /groups/{gid}/status  members[].points (+ pot.today 있으면 사용)
 //  FCM  POINTS_AWARDED (수상자) · WEEK_RESULT (전원)
@@ -509,4 +517,76 @@ internal suspend fun createProposal(groupId: String, dailyLimit: Int, hourlyLimi
 internal suspend fun castVote(proposalId: String, yes: Boolean): GroupResult<Unit> {
     val res = authedRequest("POST", "/proposals/$proposalId/vote", JSONObject().put("vote", if (yes) "yes" else "no"))
     return if (res.ok) GroupResult(Unit, null) else fail(res, "투표하지 못했어요")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 선물 — 적립 포인트로 바꾸기 (POINTS_API.md §11, 11/18)
+//
+//  GET  /groups/{gid}/gifts                 → { gifts: [ { giftId, ownerId, ownerNickname, name, price,
+//                                                status: "open"|"sold"|"received", buyerId, buyerNickname,
+//                                                soldAt, receivedAt, ownerLeft } ] }     404 = 서버 미구현 → 화면에 안 그림
+//  POST /groups/{gid}/gifts                 ← { name, price }     내 열린 선물 등록 또는 수정 (한 사람 1개)
+//  POST /groups/{gid}/gifts/{giftId}/buy    → { savedPoints, gift }   403 내 선물·대기·선물 안 걺 / 409 이미 팔림 / 400 포인트 부족
+//  POST /groups/{gid}/gifts/{giftId}/received      산 사람만. 전달 완료
+//  GET  /groups/{gid}     members[].giftRegistered      GET /invites/{code}  giftRequired
+//  FCM  GIFT_BOUGHT (판 사람) · GIFT_RECEIVED (판 사람)
+// ─────────────────────────────────────────────────────────────────────────
+internal const val GIFT_NAME_MAX = 30
+internal const val GIFT_PRICE_DIGITS = 7
+internal const val GIFT_PRICE_MAX = 9_999_999
+
+internal data class GroupGift(
+    val giftId: String,
+    val ownerId: String,
+    val ownerNickname: String,
+    val name: String,
+    val price: Int,
+    val status: String,             // open | sold | received
+    val buyerId: String?,
+    val buyerNickname: String?,
+    val soldAt: Long?,
+    val receivedAt: Long?,
+    val ownerLeft: Boolean = false  // 판 사람이 전달 전에 그룹을 나감
+)
+
+private fun parseGift(o: JSONObject): GroupGift? {
+    val id = o.str("giftId").ifBlank { o.str("id") }
+    if (id.isBlank()) return null
+    return GroupGift(
+        giftId = id,
+        ownerId = o.str("ownerId"),
+        ownerNickname = o.str("ownerNickname").ifBlank { "이름 없음" },
+        name = o.str("name").ifBlank { "선물" },
+        price = o.optInt("price", 0),
+        status = o.str("status").ifBlank { "open" },
+        buyerId = o.str("buyerId").takeIf { it.isNotBlank() },
+        buyerNickname = o.str("buyerNickname").takeIf { it.isNotBlank() },
+        soldAt = o.optLongOrNull("soldAt"),
+        receivedAt = o.optLongOrNull("receivedAt"),
+        ownerLeft = o.optBoolean("ownerLeft", false)
+    )
+}
+
+// 선물 목록. 서버가 아직 없거나(404) 실패하면 null — 호출부는 선물 영역을 그리지 않는다.
+internal suspend fun fetchGifts(groupId: String): List<GroupGift>? {
+    val res = authedRequest("GET", "/groups/$groupId/gifts")
+    val arr = res.json?.optJSONArray("gifts")
+    if (!res.ok || arr == null) return null
+    return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseGift) }
+}
+
+// 내 선물 등록 또는 수정 (열린 선물이 있으면 그걸 고친다)
+internal suspend fun saveMyGift(groupId: String, name: String, price: Int): GroupResult<Unit> {
+    val res = authedRequest("POST", "/groups/$groupId/gifts", JSONObject().put("name", name).put("price", price))
+    return if (res.ok) GroupResult(Unit, null) else fail(res, "선물을 저장하지 못했어요")
+}
+
+internal suspend fun buyGift(groupId: String, giftId: String): GroupResult<Unit> {
+    val res = authedRequest("POST", "/groups/$groupId/gifts/$giftId/buy")
+    return if (res.ok) GroupResult(Unit, null) else fail(res, "선물을 사지 못했어요")
+}
+
+internal suspend fun confirmGiftReceived(groupId: String, giftId: String): GroupResult<Unit> {
+    val res = authedRequest("POST", "/groups/$groupId/gifts/$giftId/received")
+    return if (res.ok) GroupResult(Unit, null) else fail(res, "전달 완료로 바꾸지 못했어요")
 }

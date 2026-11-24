@@ -158,6 +158,8 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private var blockPopupShowing = false
     // 로그아웃 안내 팝업을 마지막으로 띄운 시각 — 밀어낸 뒤 바로 다시 들어와도 3초 안에는 또 띄우지 않는다
     private var loggedOutPopupAtMs = 0L
+    // 차단 안내 팝업을 마지막으로 띄운 시각 — 스와이프로 다시 띄울 때 3초(팝업이 떠 있는 시간) 안에는 겹쳐 띄우지 않는다
+    private var blockPopupAtMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // 화면이 꺼지면(전원 버튼 등) 떠 있던 popup 을 내려서 잠금화면 위에 남지 않게 함.
@@ -531,13 +533,17 @@ class ShortCutAccessibilityService : AccessibilityService() {
         val outcome = detector.onEvent(this, event)
 
         // 5분 차단 기간 중 — 쇼츠/릴스 진입(entered) 또는 안에서 스와이프(scrolled) 할 때마다 BACK 으로 밀어냄.
-        // 진입 시점에만 popup 표시. CONTENT_CHANGED 같은 outcome=NONE 이벤트로는 BACK 발사 안 함
+        // popup 은 진입할 때, 그리고 진입 신호 없이 스와이프로 밀려날 때도 띄운다 (11/19).
+        //   인스타는 그만보기 때 BACK 으로 릴스만 닫는데, 이때 릴스 이탈이 감지되지 않으면 inShortsMode 가 켜진 채로 남는다.
+        //   그러면 릴스 탭에 다시 들어와도 entered 가 안 와서, 팝업 없이 스와이프마다 BACK 만 나갔다 (차단은 되는데 안내가 없던 문제).
+        // CONTENT_CHANGED 같은 outcome=NONE 이벤트로는 BACK 발사 안 함
         // (예전 코드처럼 모든 이벤트에 BACK 발사하면 IG 일반 피드 진입할 때 잠깐 노출되는 reel_pager 노드까지
         //  잡혀서 BACK 무한 루프로 앱 자체에 못 들어가는 문제 발생 → outcome 기반으로 정확히 쇼츠 행위 시에만 차단).
         if (detector.inShortsMode && now < stopUntilMs) {
-            if (outcome.entered) {
+            if (outcome.entered || (outcome.scrolled && now - blockPopupAtMs > 3_000L)) {
                 val remaining = ((stopUntilMs - now) / 1000).toInt() + 1
-                Log.d(TAG, "차단 기간 중 쇼츠 진입 시도 (${detector.packageName}) — 남은 ${remaining}초")
+                Log.d(TAG, "차단 기간 중 쇼츠 ${if (outcome.entered) "진입" else "스와이프"} (${detector.packageName}) — 남은 ${remaining}초")
+                blockPopupAtMs = now
                 showBlockPopup(remaining)
             }
             if (outcome.entered || outcome.scrolled) {
