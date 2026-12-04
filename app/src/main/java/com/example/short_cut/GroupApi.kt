@@ -85,7 +85,12 @@ internal data class GroupList(val groups: List<GroupSummary>, val maxGroups: Int
 internal data class GroupDetail(val summary: GroupSummary, val members: List<GroupMember>)
 // isFull: 정원이 찼는지 (GET /invites/{code} 미리보기). 미리보기는 이름·설명·인원만 오고 한도·찬성률은 없을 수 있다.
 // giftRequired: 이 그룹은 선물을 걸어야 참가로 넘어간다 (§11) — 가입 안내창에 한 줄 띄움
-internal data class InviteInfo(val code: String, val expiresAt: Long?, val group: GroupSummary, val isFull: Boolean = false, val giftRequired: Boolean = false)
+// gifts: 이 그룹에 지금 걸려 있는 선물 (가입 창 둘째 화면에서 보고 내 선물을 정한다, §11-7). 서버가 안 주면 빈 목록
+internal data class InviteGift(val ownerNickname: String, val name: String, val price: Int)
+internal data class InviteInfo(
+    val code: String, val expiresAt: Long?, val group: GroupSummary, val isFull: Boolean = false,
+    val giftRequired: Boolean = false, val gifts: List<InviteGift> = emptyList()
+)
 
 // 성공이면 value, 실패면 사용자에게 보여 줄 error 문구.
 internal data class GroupResult<T>(val value: T?, val error: String?)
@@ -197,7 +202,7 @@ internal suspend fun fetchGroups(): GroupResult<GroupList> {
 // 성공 시 새 그룹의 groupId.
 internal suspend fun createGroup(
     name: String, description: String, dailyLimit: Int, hourlyLimit: Int, voteThreshold: Int,
-    nickname: String = ""
+    nickname: String = "", giftName: String? = null, giftPrice: Int? = null
 ): GroupResult<String> {
     val body = JSONObject()
         .put("name", name)
@@ -205,11 +210,15 @@ internal suspend fun createGroup(
         .put("description", description)
         .put("goal", JSONObject().put("dailyLimit", dailyLimit).put("hourlyLimit", hourlyLimit))
         .put("approvalRate", voteThreshold)   // 서버 칸 이름은 approvalRate (1~100 정수)
+    val withGift = !giftName.isNullOrBlank() && giftPrice != null
+    if (withGift) body.put("gift", giftBody(giftName!!, giftPrice!!))   // 만든 사람도 선물 필수 (§11-7)
     val res = authedRequest("POST", "/groups", body)
     val gid = res.json?.groupIdOrEmpty().orEmpty()
     if (res.ok && gid.isEmpty()) android.util.Log.w("GroupApi", "POST /groups 성공인데 groupId 없음 — 응답: ${res.json}")
-    return if (res.ok && gid.isNotEmpty()) GroupResult(gid, null)
-           else fail(res, if (res.ok) "응답에 그룹 ID가 없어요" else "그룹을 만들지 못했어요")
+    if (!res.ok || gid.isEmpty()) return fail(res, if (res.ok) "응답에 그룹 ID가 없어요" else "그룹을 만들지 못했어요")
+    // 선물 등록이 따로 실패해도 그룹은 만들어진 상태 — 그룹 화면의 "선물 걸기" 로 다시 걸 수 있다
+    if (withGift && !ensureGift(gid, res.json, giftName!!, giftPrice!!)) android.util.Log.w("GroupApi", "그룹은 만들었지만 선물 등록 실패 — 그룹 화면에서 다시")
+    return GroupResult(gid, null)
 }
 
 internal suspend fun fetchGroupDetail(groupId: String): GroupResult<GroupDetail> {
@@ -219,7 +228,7 @@ internal suspend fun fetchGroupDetail(groupId: String): GroupResult<GroupDetail>
     return GroupResult(GroupDetail(parseSummary(json), parseMembers(json)), null)
 }
 
-// 카운트만 가볍게 새로고침 (30초 주기). 실패하면 null — 화면은 직전 값을 유지.
+// 카운트만 가볍게 새로고침 (10초 주기). 실패하면 null — 화면은 직전 값을 유지.
 internal suspend fun fetchGroupStatus(groupId: String): GroupStatus? {
     val res = authedRequest("GET", "/groups/$groupId/status")
     val json = res.json
@@ -242,17 +251,41 @@ internal suspend fun fetchInvite(code: String): GroupResult<InviteInfo> {
     val full = json.optBoolean("isFull", false) || (json.optJSONObject("group")?.optBoolean("isFull", false) ?: false) ||
         (g.maxMembers > 0 && g.memberCount >= g.maxMembers)
     val giftRequired = json.optBoolean("giftRequired", false) || (json.optJSONObject("group")?.optBoolean("giftRequired", false) ?: false)
-    return GroupResult(InviteInfo(code, json.optLongOrNull("expiresAt"), g, full, giftRequired), null)
+    val giftArr = json.optJSONArray("gifts") ?: json.optJSONObject("group")?.optJSONArray("gifts")
+    val gifts = if (giftArr == null) emptyList() else (0 until giftArr.length()).mapNotNull { i ->
+        val o = giftArr.optJSONObject(i) ?: return@mapNotNull null
+        InviteGift(o.str("ownerNickname").ifBlank { "이름 없음" }, o.str("name").ifBlank { return@mapNotNull null }, o.optInt("price", 0))
+    }
+    return GroupResult(InviteInfo(code, json.optLongOrNull("expiresAt"), g, full, giftRequired, gifts), null)
 }
 
 // 가입 결과 — alreadyMember: 서버가 200(이미 멤버)을 준 경우. 새로 가입하면 201.
-internal data class JoinOutcome(val groupId: String, val alreadyMember: Boolean)
+// giftSaved: 선물을 같이 보냈을 때 등록까지 됐는지 (false 면 그룹 화면에서 다시 걸어야 한다)
+internal data class JoinOutcome(val groupId: String, val alreadyMember: Boolean, val giftSaved: Boolean = true)
 
-internal suspend fun joinGroup(code: String, nickname: String = ""): GroupResult<JoinOutcome> {
-    val res = authedRequest("POST", "/groups/join", JSONObject().put("code", code).put("nickname", nickname))
+// 가입·생성 요청에 선물을 같이 싣는다 (POINTS_API.md §11-7, 12/3 교수님 피드백: 가입할 때 선물 필수).
+// 서버가 한 번에 처리했으면 응답에 giftRegistered: true 가 온다. 없으면(서버 반영 전) 바로 이어서
+// POST /groups/{gid}/gifts 로 따로 등록한다 — 같은 선물을 한 번 더 보내도 내 열린 선물을 고치는 것이라 해가 없다.
+private fun giftBody(name: String, price: Int): JSONObject = JSONObject().put("name", name).put("price", price)
+
+private suspend fun ensureGift(groupId: String, json: JSONObject?, name: String, price: Int): Boolean {
+    val done = json?.optBoolean("giftRegistered", false) == true || json?.optJSONObject("group")?.optBoolean("giftRegistered", false) == true
+    return done || saveMyGift(groupId, name, price).error == null
+}
+
+internal suspend fun joinGroup(
+    code: String, nickname: String = "", giftName: String? = null, giftPrice: Int? = null
+): GroupResult<JoinOutcome> {
+    val body = JSONObject().put("code", code).put("nickname", nickname)
+    val withGift = !giftName.isNullOrBlank() && giftPrice != null
+    if (withGift) body.put("gift", giftBody(giftName!!, giftPrice!!))
+    val res = authedRequest("POST", "/groups/join", body)
     val gid = res.json?.groupIdOrEmpty().orEmpty()
-    return if (res.ok && gid.isNotEmpty()) GroupResult(JoinOutcome(gid, alreadyMember = res.code == 200), null)
-           else fail(res, "그룹에 참여하지 못했어요")
+    if (!res.ok || gid.isEmpty()) return fail(res, "그룹에 참여하지 못했어요")
+    val already = res.code == 200
+    // 이미 멤버였으면 그 사람의 선물은 건드리지 않는다
+    val giftSaved = if (withGift && !already) ensureGift(gid, res.json, giftName!!, giftPrice!!) else true
+    return GroupResult(JoinOutcome(gid, alreadyMember = already, giftSaved = giftSaved), null)
 }
 
 internal suspend fun leaveGroup(groupId: String): GroupResult<Unit> {
@@ -266,7 +299,7 @@ internal suspend fun leaveGroup(groupId: String): GroupResult<Unit> {
 //
 //  POST /groups/{gid}/alerts   ← { type: "daily"|"hourly", count }            → { status: "ok" }
 //       (G2·G8: 그룹 한도 초과 알림. 서버가 나머지 구성원에게 FCM, 같은 날/같은 시(hour)엔 중복 발송 없음)
-//  POST /groups/{gid}/nudge    ← { targetId }                                 → 200 / 429 "잠시 후에 다시"
+//  POST /groups/{gid}/nudge    ← { targetId, message? }                       → 200 / 429 "잠시 후에 다시"   (message: POINTS_API.md §13)
 //       (G7: 보낸 사람→받는 사람 쌍으로 10분에 1번)
 //  GET  /groups/{gid}/members/{uid}                                           (G5·G6·G11)
 //       → { userId, displayName, todayCount, lastHourCount, todayPopups,
@@ -418,8 +451,13 @@ internal fun isWaitingGroup(context: Context, groupId: String): Boolean =
     context.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE).getStringSet(PK_WAITING_GROUPS, emptySet())?.contains(groupId) == true
 
 // 넛지 (G7). 429 면 서버가 준 "잠시 후에" 문구를 그대로.
-internal suspend fun sendNudge(groupId: String, targetId: String): GroupResult<Unit> {
-    val res = authedRequest("POST", "/groups/$groupId/nudge", JSONObject().put("targetId", targetId))
+// message — 보내는 사람이 적은 한마디 (선택, NUDGE_MESSAGE_MAX 자까지). 비어 있으면 칸을 안 보낸다 (POINTS_API.md §13)
+internal const val NUDGE_MESSAGE_MAX = 30
+
+internal suspend fun sendNudge(groupId: String, targetId: String, message: String = ""): GroupResult<Unit> {
+    val body = JSONObject().put("targetId", targetId)
+    if (message.isNotBlank()) body.put("message", message.trim())
+    val res = authedRequest("POST", "/groups/$groupId/nudge", body)
     return if (res.ok) GroupResult(Unit, null) else fail(res, "알림을 보내지 못했어요")
 }
 
@@ -528,7 +566,8 @@ internal suspend fun castVote(proposalId: String, yes: Boolean): GroupResult<Uni
 //  POST /groups/{gid}/gifts                 ← { name, price }     내 열린 선물 등록 또는 수정 (한 사람 1개)
 //  POST /groups/{gid}/gifts/{giftId}/buy    → { savedPoints, gift }   403 내 선물·대기·선물 안 걺 / 409 이미 팔림 / 400 포인트 부족
 //  POST /groups/{gid}/gifts/{giftId}/received      산 사람만. 전달 완료
-//  GET  /groups/{gid}     members[].giftRegistered      GET /invites/{code}  giftRequired
+//  GET  /groups/{gid}     members[].giftRegistered      GET /invites/{code}  giftRequired, gifts[ { ownerNickname, name, price } ]
+//  POST /groups/join · POST /groups   ← gift: { name, price } 를 같이 보냄 (§11-7). 응답 giftRegistered: true 면 서버가 한 번에 처리한 것
 //  FCM  GIFT_BOUGHT (판 사람) · GIFT_RECEIVED (판 사람)
 // ─────────────────────────────────────────────────────────────────────────
 internal const val GIFT_NAME_MAX = 30

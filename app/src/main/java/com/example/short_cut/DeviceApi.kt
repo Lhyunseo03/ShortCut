@@ -7,6 +7,7 @@ import com.example.short_cut.services.ShortCutMessagingService
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -111,34 +112,122 @@ internal suspend fun clearAccountLocalState(context: Context) {
 
 // ── 모드(일반/하드) 동기화 ───────────────────────────────────────────────
 // 계정 단위 설정 — 한 기기에서 바꾸면 다른 기기도 따라간다.
-//   보내기: POST /mode { deviceId, mode: "normal" | "hard" }   → 서버가 users/{uid}.appMode 저장 + 다른 기기에 COUNT_UPDATED
-//   받기  : GET /sync 응답의 appMode
-// (서버에 아직 없으면 POST 는 404, /sync 에는 appMode 가 없어 아무 일도 일어나지 않는다 — 기기별 설정으로 동작)
+//
+// 변경 제한 (12/4, POINTS_API.md §12): 아무 때나 일반으로 돌릴 수 있으면 하드 모드가 의미가 없다.
+//   일반 → 하드 : 바로 적용
+//   하드 → 일반 : 예약만 된다. 다음 주 월요일 0시부터 일반 (한도 변경과 같은 시점). 그 전에 하드를 다시 고르면 예약 취소.
+//
+//   보내기: POST /mode { deviceId, mode: "hard" }            → 바로 하드 + 예약 취소
+//           POST /mode/reserve { deviceId, mode: "normal" }  → { appMode: "hard", pendingMode: "normal", pendingModeAt }
+//   받기  : GET /sync 응답의 appMode (+ pendingMode, pendingModeAt)
+// 서버에 /mode/reserve 가 아직 없으면(404) 예약은 이 기기에만 저장되고, 월요일이 되면 이 기기가 POST /mode normal 로 알린다.
 internal const val PK_APP_MODE = "appMode"
 private const val PK_APP_MODE_CHANGED_AT = "appModeChangedAt"
+internal const val PK_PENDING_MODE_AT = "pendingAppModeAt"        // 일반 모드 예약 적용 시각 (ms). 0 = 예약 없음
+private const val PK_MODE_NORMAL_UNSENT = "appModeNormalUnsent"   // 예약이 적용돼 일반이 됐는데 서버에 아직 못 알림
 
-// 이 기기에서 모드를 바꿨을 때: 로컬 저장 + 서버 업로드
-internal suspend fun setAppMode(context: Context, mode: String) {
-    val app = context.applicationContext
-    app.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE).edit()
-        .putString(PK_APP_MODE, mode)
-        .putLong(PK_APP_MODE_CHANGED_AT, System.currentTimeMillis())
-        .apply()
-    val res = authedRequest("POST", "/mode", JSONObject().put("deviceId", DeviceId.get(app)).put("mode", mode))
-    Log.d("DeviceApi", "POST /mode $mode → ${res.code}")
+// 다음 월요일 0시 (기기 시간대). 오늘이 월요일이어도 "다음 주" 월요일.
+internal fun nextMondayStartMs(now: Long): Long {
+    val cal = java.util.Calendar.getInstance()
+    cal.timeInMillis = now
+    cal.set(java.util.Calendar.HOUR_OF_DAY, 0); cal.set(java.util.Calendar.MINUTE, 0)
+    cal.set(java.util.Calendar.SECOND, 0); cal.set(java.util.Calendar.MILLISECOND, 0)
+    val daysFromMonday = (cal.get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7   // 월=0 … 일=6
+    cal.add(java.util.Calendar.DAY_OF_MONTH, 7 - daysFromMonday)
+    return cal.timeInMillis
 }
 
-// /sync 응답의 appMode 를 로컬에 반영. 바뀌었으면 true.
+// 일반 모드 예약 시각. 예약이 없으면 null.
+internal fun pendingNormalAt(context: Context): Long? =
+    context.applicationContext.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE)
+        .getLong(PK_PENDING_MODE_AT, 0L).takeIf { it > 0L }
+
+// 지금 적용 중인 모드. 예약 시각이 지났으면 여기서 일반으로 바꾸고 돌려준다 (팝업을 띄우기 직전에도 불린다).
+internal fun effectiveAppMode(context: Context): String {
+    val app = context.applicationContext
+    val prefs = app.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE)
+    val mode = prefs.getString(PK_APP_MODE, "normal") ?: "normal"
+    val at = prefs.getLong(PK_PENDING_MODE_AT, 0L)
+    if (mode == "hard" && at > 0L && TrustedClock.now() >= at) {
+        prefs.edit()
+            .putString(PK_APP_MODE, "normal")
+            .putLong(PK_APP_MODE_CHANGED_AT, System.currentTimeMillis())
+            .remove(PK_PENDING_MODE_AT)
+            .putBoolean(PK_MODE_NORMAL_UNSENT, true)
+            .apply()
+        Log.d("DeviceApi", "일반 모드 예약 적용 (월요일)")
+        appScope.launch { pushNormalMode(app) }
+        return "normal"
+    }
+    return mode
+}
+
+// 예약이 적용된 뒤 서버에 일반 모드를 알린다. 실패하면 표시를 남겨 두고 다음 /sync 때 다시 보낸다.
+private suspend fun pushNormalMode(app: Context) {
+    val res = authedRequest("POST", "/mode", JSONObject().put("deviceId", DeviceId.get(app)).put("mode", "normal"))
+    Log.d("DeviceApi", "POST /mode normal (예약 적용) → ${res.code}")
+    if (res.ok || res.code == 404) {
+        app.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE).edit().remove(PK_MODE_NORMAL_UNSENT).apply()
+    }
+}
+
+// 이 기기에서 모드를 골랐을 때. 돌려주는 값: 일반 모드 예약 시각 (예약이 생겼거나 남아 있으면), 아니면 null.
+//   "hard"   : 바로 하드. 걸려 있던 일반 예약은 취소.
+//   "normal" : 지금 하드면 예약만 한다 (다음 주 월요일). 이미 일반이면 아무 일도 없다.
+internal suspend fun setAppMode(context: Context, mode: String): Long? {
+    val app = context.applicationContext
+    val prefs = app.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE)
+    val current = effectiveAppMode(app)
+    val deviceBody = JSONObject().put("deviceId", DeviceId.get(app))
+    if (mode == "hard") {
+        prefs.edit()
+            .putString(PK_APP_MODE, "hard")
+            .putLong(PK_APP_MODE_CHANGED_AT, System.currentTimeMillis())
+            .remove(PK_PENDING_MODE_AT).remove(PK_MODE_NORMAL_UNSENT)
+            .apply()
+        val res = authedRequest("POST", "/mode", deviceBody.put("mode", "hard"))
+        Log.d("DeviceApi", "POST /mode hard → ${res.code}")
+        return null
+    }
+    if (current != "hard") return null
+    // 하드 → 일반: 예약
+    val localAt = nextMondayStartMs(TrustedClock.now())
+    prefs.edit().putLong(PK_PENDING_MODE_AT, localAt).putLong(PK_APP_MODE_CHANGED_AT, System.currentTimeMillis()).apply()
+    val res = authedRequest("POST", "/mode/reserve", deviceBody.put("mode", "normal"))
+    Log.d("DeviceApi", "POST /mode/reserve normal → ${res.code}")
+    // 서버가 적용 시각을 주면 그 값으로 맞춘다 (기기 시계가 틀려도 같게)
+    val serverAt = res.json?.optLong("pendingModeAt", 0L)?.takeIf { it > 0L }
+    if (serverAt != null) prefs.edit().putLong(PK_PENDING_MODE_AT, serverAt).apply()
+    return serverAt ?: localAt
+}
+
+// /sync 응답의 appMode (+ 예약) 를 로컬에 반영. 모드가 바뀌었으면 true.
 // 방금 이 기기에서 바꾼 직후(15초)에는 무시 — 업로드가 서버에 닿기 전의 옛 값으로 되돌아가지 않게.
 internal fun applyServerAppMode(context: Context, syncJson: JSONObject): Boolean {
     val mode = syncJson.optString("appMode")
     if (mode != "normal" && mode != "hard") return false
-    val prefs = context.applicationContext.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE)
+    val app = context.applicationContext
+    val prefs = app.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE)
     if (System.currentTimeMillis() - prefs.getLong(PK_APP_MODE_CHANGED_AT, 0L) < 15_000L) return false
-    if (prefs.getString(PK_APP_MODE, "normal") == mode) return false
-    prefs.edit().putString(PK_APP_MODE, mode).apply()
-    Log.d("DeviceApi", "다른 기기에서 모드 변경 → $mode 적용")
-    return true
+    // 예약이 적용돼 일반이 됐는데 서버가 아직 모르면, 서버 값(하드)으로 되돌아가지 말고 다시 알린다
+    if (prefs.getBoolean(PK_MODE_NORMAL_UNSENT, false)) {
+        if (mode == "normal") prefs.edit().remove(PK_MODE_NORMAL_UNSENT).apply()
+        else { appScope.launch { pushNormalMode(app) }; return false }
+    }
+    val e = prefs.edit()
+    // 예약 — 서버가 pendingMode 칸을 주면 그대로 따른다. 칸이 없으면(서버 반영 전) 이 기기의 예약을 그대로 둔다.
+    if (syncJson.has("pendingMode")) {
+        val at = if (syncJson.isNull("pendingMode")) 0L else syncJson.optLong("pendingModeAt", 0L)
+        if (syncJson.optString("pendingMode") == "normal" && at > 0L) e.putLong(PK_PENDING_MODE_AT, at) else e.remove(PK_PENDING_MODE_AT)
+    }
+    val changed = prefs.getString(PK_APP_MODE, "normal") != mode
+    if (changed) {
+        e.putString(PK_APP_MODE, mode)
+        if (mode == "normal") e.remove(PK_PENDING_MODE_AT)   // 일반이 됐으면 남은 예약은 끝난 것
+        Log.d("DeviceApi", "다른 기기에서 모드 변경 → $mode 적용")
+    }
+    e.apply()
+    return changed
 }
 
 // ── 닉네임 동기화 ────────────────────────────────────────────────────────

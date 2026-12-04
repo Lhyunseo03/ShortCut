@@ -70,7 +70,19 @@ internal fun GiftCard(
     val myOpen = gifts.firstOrNull { it.ownerId == myId && it.status == "open" }
     val everSold = gifts.any { it.ownerId == myId && it.status != "open" }
     val others = gifts.filter { it.status == "open" && it.ownerId != myId }.sortedBy { it.price }
-    val moving = gifts.filter { it.status == "sold" }.sortedByDescending { it.soldAt ?: 0L }
+    // 주고받는 중 — 그룹을 나간 사람이 낀 선물은 정리해서 보여 준다.
+    // 12/4 부터는 서버가 탈퇴할 때 직접 정리한다 (환불 · 되돌림, POINTS_API.md §11-8). 아래는 그 전에 남은 기록용.
+    //  · 산 사람이 나갔으면: 줄 사람이 없으니 아무에게도 안 보인다
+    //  · 판 사람이 나갔으면: 산 사람에게만 보인다 ("○○ 님이 그룹을 나갔어요")
+    val memberIds = members.map { it.userId }.toSet()
+    val moving = gifts.filter { it.status == "sold" }
+        .filter { g ->
+            if (memberIds.isEmpty()) return@filter true                       // 구성원 목록을 못 받았으면 거르지 않는다
+            val buyerHere = g.buyerId == null || g.buyerId in memberIds
+            val ownerHere = !g.ownerLeft && g.ownerId in memberIds
+            buyerHere && (ownerHere || g.buyerId == myId)
+        }
+        .sortedByDescending { it.soldAt ?: 0L }
     val done = gifts.filter { it.status == "received" }.sortedByDescending { it.receivedAt ?: 0L }.take(3)
 
     var editing by remember { mutableStateOf(false) }
@@ -157,7 +169,8 @@ internal fun GiftCard(
                             Text(g.name, fontSize = 14.sp, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             when {
                                 g.ownerId == myId -> Text("$buyer 님이 가져갔어요. 전달해 주세요", fontSize = 11.sp, color = OverRed)
-                                g.buyerId == myId && g.ownerLeft -> Text("${g.ownerNickname} 님이 그룹을 나갔어요", fontSize = 11.sp, color = OverRed)
+                                g.buyerId == myId && (g.ownerLeft || (memberIds.isNotEmpty() && g.ownerId !in memberIds)) ->
+                                    Text("${g.ownerNickname} 님이 그룹을 나갔어요", fontSize = 11.sp, color = OverRed)
                                 g.buyerId == myId -> Text("${g.ownerNickname} 님이 전달할 거예요", fontSize = 11.sp, color = SubInk)
                                 else -> Text("${g.ownerNickname} → $buyer · 전달 중", fontSize = 11.sp, color = SubInk)
                             }
@@ -234,15 +247,52 @@ internal fun GiftCard(
     }
 }
 
-// 선물 걸기 · 수정 — 이름 1~30자, 가격 1~9,999,999 (7자리). 상한은 자릿수뿐 (공평함이 아니라 숫자 범위·화면 때문)
+// 선물 이름·가격 입력칸 — 선물 걸기/수정 창, 가입 창, 그룹 만들기 화면이 같이 쓴다.
+// 이름 1~30자, 가격 1~9,999,999 (7자리). 상한은 자릿수뿐 (공평함이 아니라 숫자 범위·화면 때문)
+internal fun giftInputValid(name: String, price: String): Boolean {
+    val p = price.toIntOrNull()
+    return name.isNotBlank() && p != null && p in 1..GIFT_PRICE_MAX
+}
+
+@Composable
+internal fun GiftFields(
+    name: String, price: String, enabled: Boolean,
+    onName: (String) -> Unit, onPrice: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var nameOver by remember { mutableStateOf(false) }
+    var priceOver by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = name,
+        onValueChange = { v -> acceptWithin(GIFT_NAME_MAX, v.replace("\n", " "), onName, { nameOver = it }) },
+        label = { Text("선물 이름") },
+        placeholder = { Text("예: 메가커피 아메리카노") },
+        singleLine = true,
+        enabled = enabled,
+        isError = nameOver,
+        supportingText = overLimitHint(nameOver, "선물 이름은 ${GIFT_NAME_MAX}자까지만 입력할 수 있어요"),
+        modifier = modifier
+    )
+    OutlinedTextField(
+        value = price,
+        // 숫자만, 앞자리 0 제거, 7자리까지
+        onValueChange = { v -> acceptWithin(GIFT_PRICE_DIGITS, v.filter { it.isDigit() }.trimStart('0'), onPrice, { priceOver = it }) },
+        label = { Text("가격 (적립 포인트)") },
+        singleLine = true,
+        enabled = enabled,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        isError = priceOver,
+        supportingText = overLimitHint(priceOver, "가격은 ${GIFT_PRICE_DIGITS}자리까지만 입력할 수 있어요"),
+        modifier = modifier
+    )
+}
+
+// 선물 걸기 · 수정 창
 @Composable
 private fun GiftEditDialog(current: GroupGift?, busy: Boolean, onDismiss: () -> Unit, onSave: (String, Int) -> Unit) {
     var name by remember { mutableStateOf(current?.name.orEmpty()) }
     var price by remember { mutableStateOf(current?.price?.toString().orEmpty()) }
-    var nameOver by remember { mutableStateOf(false) }
-    var priceOver by remember { mutableStateOf(false) }
-    val priceInt = price.toIntOrNull()
-    val valid = name.isNotBlank() && priceInt != null && priceInt in 1..GIFT_PRICE_MAX
+    val valid = giftInputValid(name, price)
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -250,32 +300,12 @@ private fun GiftEditDialog(current: GroupGift?, busy: Boolean, onDismiss: () -> 
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("구성원이 적립 포인트로 살 수 있는 선물이에요. 팔리면 직접 전달해 주세요.", fontSize = 13.sp, color = SubInk)
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { v -> acceptWithin(GIFT_NAME_MAX, v.replace("\n", " "), { name = it }, { nameOver = it }) },
-                    label = { Text("선물 이름") },
-                    placeholder = { Text("예: 메가커피 아메리카노") },
-                    singleLine = true,
-                    enabled = !busy,
-                    isError = nameOver,
-                    supportingText = overLimitHint(nameOver, "선물 이름은 ${GIFT_NAME_MAX}자까지만 입력할 수 있어요")
-                )
-                OutlinedTextField(
-                    value = price,
-                    // 숫자만, 앞자리 0 제거, 7자리까지
-                    onValueChange = { v -> acceptWithin(GIFT_PRICE_DIGITS, v.filter { it.isDigit() }.trimStart('0'), { price = it }, { priceOver = it }) },
-                    label = { Text("가격 (적립 포인트)") },
-                    singleLine = true,
-                    enabled = !busy,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    isError = priceOver,
-                    supportingText = overLimitHint(priceOver, "가격은 ${GIFT_PRICE_DIGITS}자리까지만 입력할 수 있어요")
-                )
+                GiftFields(name, price, enabled = !busy, onName = { name = it }, onPrice = { price = it })
             }
         },
         // 긍정 버튼(저장)을 왼쪽에 — AlertDialog 는 dismissButton 을 왼쪽에 그린다
         dismissButton = {
-            TextButton(enabled = valid && !busy, onClick = { onSave(name.trim(), priceInt ?: return@TextButton) }) {
+            TextButton(enabled = valid && !busy, onClick = { onSave(name.trim(), price.toIntOrNull() ?: return@TextButton) }) {
                 Text(if (busy) "저장 중…" else "저장")
             }
         },

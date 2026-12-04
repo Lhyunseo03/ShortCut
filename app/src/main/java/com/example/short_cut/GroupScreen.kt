@@ -374,9 +374,15 @@ private fun GroupCard(group: GroupSummary, myToday: Int, onClick: () -> Unit) {
                     color = if (over) OverRed else SubInk
                 )
                 // 이번 주 포인트 — 서버가 myPoints 를 주면. null 이면서 키가 있으면 대기 중
-                when {
-                    group.myWaiting -> Text("다음 주부터 참가", fontSize = 12.sp, color = Color(0xFF1565C0))
-                    group.myPoints != null -> Text("${group.myPoints}점", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                // 그 아래 적립 포인트(받은 벌금통 누적, POINTS_API.md §2-4) — 0 보다 클 때만
+                Column(horizontalAlignment = Alignment.End) {
+                    when {
+                        group.myWaiting -> Text("다음 주부터 참가", fontSize = 12.sp, color = Color(0xFF1565C0))
+                        group.myPoints != null -> Text("${group.myPoints}점", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                    }
+                    group.mySavedPoints?.takeIf { it > 0 }?.let { saved ->
+                        Text("적립 ${saved}점", fontSize = 11.sp, color = Color(0xFF1565C0))
+                    }
                 }
             }
         }
@@ -392,6 +398,10 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
     var invite by remember { mutableStateOf<InviteInfo?>(null) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 가입할 때 선물 필수 (§11-7) — 미리보기 다음에 선물을 적는 둘째 화면을 거친다
+    var giftStep by remember { mutableStateOf(false) }
+    var giftName by remember { mutableStateOf("") }
+    var giftPrice by remember { mutableStateOf("") }
 
     // 초대 링크로 들어온 경우 — 코드가 이미 있으니 그룹 미리보기까지 바로 불러온다
     LaunchedEffect(initialCode) {
@@ -406,7 +416,7 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(if (invite == null) "코드로 참여" else "이 그룹에 참여할까요?", fontWeight = FontWeight.Bold) },
+        title = { Text(if (invite == null) "코드로 참여" else if (giftStep) "선물 걸기" else "이 그룹에 참여할까요?", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val info = invite
@@ -423,6 +433,20 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
                         enabled = !busy,
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters)
                     )
+                } else if (giftStep) {
+                    Text("참여하려면 선물을 하나 걸어야 해요. 구성원이 적립 포인트로 살 수 있고, 팔리면 직접 전달해요.", fontSize = 13.sp, color = SubInk)
+                    // 다른 구성원이 걸어 둔 선물 — 보고 내 선물과 가격을 정할 수 있게 (최대 5개)
+                    if (info.gifts.isNotEmpty()) {
+                        Text("이 그룹의 선물", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                        info.gifts.sortedBy { it.price }.take(5).forEach { g ->
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                Text("${g.name} · ${g.ownerNickname}", fontSize = 12.sp, color = SubInk, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text("%,d점".format(g.price), fontSize = 12.sp, color = Ink)
+                            }
+                        }
+                        if (info.gifts.size > 5) Text("외 ${info.gifts.size - 5}개", fontSize = 11.sp, color = SubInk)
+                    }
+                    GiftFields(giftName, giftPrice, enabled = !busy, onName = { giftName = it; error = null }, onPrice = { giftPrice = it; error = null })
                 } else {
                     Text(info.group.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
                     if (info.group.description.isNotBlank()) {
@@ -435,30 +459,40 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
                     if (info.group.voteThreshold > 0) InfoRow("찬성률", "${info.group.voteThreshold}%")
                     InfoRow("인원", "${info.group.memberCount}/${info.group.maxMembers}")
                     if (info.isFull) Text("정원이 찼어요", fontSize = 13.sp, color = OverRed)
-                    if (info.giftRequired) Text("이 그룹은 선물을 걸어야 참가해요", fontSize = 13.sp, color = Color(0xFF1565C0))
+                    if (info.giftRequired) Text("참여하려면 선물을 하나 걸어야 해요", fontSize = 13.sp, color = Color(0xFF1565C0))
                 }
                 error?.let { Text(it, fontSize = 13.sp, color = OverRed) }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !busy && code.length == 6 && invite?.isFull != true,
+                enabled = !busy && code.length == 6 && invite?.isFull != true && (!giftStep || giftInputValid(giftName, giftPrice)),
                 onClick = {
                     busy = true
                     error = null
                     scope.launch {
-                        if (invite == null) {
+                        val info = invite
+                        if (info == null) {
                             val res = fetchInvite(code)
                             invite = res.value
                             error = res.error
+                        } else if (info.giftRequired && !giftStep) {
+                            giftStep = true   // 미리보기 → 선물 적는 화면 (서버 호출 없음)
                         } else {
-                            val res = joinGroup(code, explicitNickname(context))   // 직접 정한 닉네임만 (없으면 서버가 기존 값/구글 이름 사용)
+                            val res = joinGroup(
+                                code, explicitNickname(context),   // 직접 정한 닉네임만 (없으면 서버가 기존 값/구글 이름 사용)
+                                giftName = giftName.trim().takeIf { giftStep }, giftPrice = giftPrice.toIntOrNull().takeIf { giftStep }
+                            )
                             val joined = res.value
                             if (joined != null) {
                                 // 이미 멤버면 그 그룹 화면으로 보내되, 새로 가입한 게 아니라는 걸 알려 준다
                                 Toast.makeText(
                                     context,
-                                    if (joined.alreadyMember) "이미 참여 중인 그룹이에요" else "그룹에 참여했어요",
+                                    when {
+                                        joined.alreadyMember -> "이미 참여 중인 그룹이에요"
+                                        !joined.giftSaved -> "참여했어요. 선물은 그룹 화면에서 다시 걸어 주세요"
+                                        else -> "그룹에 참여했어요"
+                                    },
                                     Toast.LENGTH_SHORT
                                 ).show()
                                 onJoined(joined.groupId)
@@ -467,7 +501,7 @@ private fun JoinByCodeDialog(initialCode: String = "", onDismiss: () -> Unit, on
                         busy = false
                     }
                 }
-            ) { Text(if (busy) "확인 중…" else if (invite == null) "확인" else "참여") }
+            ) { Text(if (busy) "확인 중…" else if (invite == null) "확인" else if (invite?.giftRequired == true && !giftStep) "다음" else "참여") }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("취소") } }
     )
@@ -489,10 +523,13 @@ private fun GroupCreateScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
     var thresholdOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 만든 사람도 선물을 하나 걸어야 한다 (§11-7)
+    var giftName by remember { mutableStateOf("") }
+    var giftPrice by remember { mutableStateOf("") }
 
     // 서버 규칙(스펙 §2): hourlyLimit 은 dailyLimit 보다 클 수 없음 — 서버 400 대신 앱에서 먼저 막는다
     val hourlyTooHigh = hourly > daily
-    val canSubmit = !busy && name.isNotBlank() && !hourlyTooHigh
+    val canSubmit = !busy && name.isNotBlank() && !hourlyTooHigh && giftInputValid(giftName, giftPrice)
 
     Column(modifier = Modifier.fillMaxSize()) {
         GroupTopBar(title = "그룹 만들기", onBack = onBack)
@@ -564,6 +601,20 @@ private fun GroupCreateScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
                 fontSize = 13.sp,
                 color = SubInk
             )
+
+            HorizontalDivider(color = Color(0xFFEEEEEE))
+
+            SectionTitle("내 선물")
+            Text(
+                text = "구성원은 모두 선물을 하나씩 걸어요. 다른 구성원이 적립 포인트로 살 수 있고, 팔리면 직접 전달해요.",
+                fontSize = 13.sp,
+                color = SubInk
+            )
+            GiftFields(
+                giftName, giftPrice, enabled = !busy,
+                onName = { giftName = it; error = null }, onPrice = { giftPrice = it; error = null },
+                modifier = Modifier.fillMaxWidth()
+            )
             error?.let { Text(it, fontSize = 14.sp, color = OverRed) }
             Spacer(Modifier.height(8.dp))
         }
@@ -574,7 +625,10 @@ private fun GroupCreateScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
                     busy = true
                     error = null
                     scope.launch {
-                        val res = createGroup(name.trim(), description.trim(), daily, hourly, threshold, explicitNickname(context))
+                        val res = createGroup(
+                            name.trim(), description.trim(), daily, hourly, threshold, explicitNickname(context),
+                            giftName = giftName.trim(), giftPrice = giftPrice.toIntOrNull()
+                        )
                         val gid = res.value
                         busy = false
                         if (gid != null) {
@@ -605,6 +659,20 @@ private fun GroupDetailScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 알림 보내기 — 종 아이콘을 누르면 메시지 입력창부터 (POINTS_API.md §13)
+    var nudgeTarget by remember { mutableStateOf<GroupMember?>(null) }
+    var nudgeBusy by remember { mutableStateOf(false) }
+    nudgeTarget?.let { target ->
+        NudgeDialog(nickname = target.nickname, busy = nudgeBusy, onDismiss = { nudgeTarget = null }) { msg ->
+            nudgeBusy = true
+            scope.launch {
+                val res = sendNudge(groupId, target.userId, msg)
+                nudgeBusy = false
+                nudgeTarget = null
+                Toast.makeText(context, res.error ?: "${target.nickname} 님에게 알림을 보냈어요", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     // 한도 변경 제안 상태 (G9) — 서버 미구현이면 "제안 가능" 으로 표시
     var proposalStatus by remember { mutableStateOf<ProposalStatus?>(null) }
     LaunchedEffect(groupId) { proposalStatus = fetchProposalStatus(groupId).value }
@@ -654,13 +722,13 @@ private fun GroupDetailScreen(
         error = res.error
         loading = false
         if (res.value == null) return@LaunchedEffect
-        // 선물 목록 — 화면에 들어올 때와 등록·구매·받았어요 직후(reloadKey)에만 받는다 (30초 루프에는 안 넣음)
+        // 선물 목록 — 화면에 들어올 때와 등록·구매·받았어요 직후(reloadKey)에만 받는다 (10초 루프에는 안 넣음)
         gifts = fetchGifts(groupId)
 
-        // 30초마다 카운트 새로고침. 구성원 구성(가입·탈퇴)이 바뀌었으면 전체를 다시 받는다.
+        // 10초마다 카운트 새로고침 (12/4: 30초 → 10초, 서버 캐시도 15초 → 5초). 구성원 구성(가입·탈퇴)이 바뀌었으면 전체를 다시 받는다.
         // 화면을 떠나면 LaunchedEffect 가 취소되며 같이 멈춘다.
         while (true) {
-            delay(30_000)
+            delay(10_000)
             val current = detail ?: continue
             val status = fetchGroupStatus(groupId)
             val fresh = status?.members
@@ -677,7 +745,7 @@ private fun GroupDetailScreen(
             }
             val byId = fresh.associateBy { it.userId }
             detail = current.copy(
-                // status 가 벌금통을 주면 홈 카드도 30초마다 갱신
+                // status 가 벌금통을 주면 홈 카드도 10초마다 갱신
                 summary = status.pot?.let { current.summary.copy(pot = it) } ?: current.summary,
                 members = current.members.map { m ->
                     // status 응답엔 닉네임·대기·수상 여부가 없을 수 있으므로 기존 값 유지
@@ -746,14 +814,7 @@ private fun GroupDetailScreen(
                         MemberRow(
                             rank = i + 1, member = shown, group = g, isMe = isMe,
                             onClick = { onOpenMember(g, shown, isMe) },
-                            onNudge = if (isMe) null else {
-                                {
-                                    scope.launch {
-                                        val res = sendNudge(g.groupId, m.userId)
-                                        Toast.makeText(context, res.error ?: "${shown.nickname} 님에게 알림을 보냈어요", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
+                            onNudge = if (isMe) null else { { nudgeTarget = shown } }
                         )
                     }
                     Spacer(Modifier.height(8.dp))

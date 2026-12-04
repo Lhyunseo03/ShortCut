@@ -32,7 +32,7 @@ internal object GroupNotifications {
         "GROUP_ALERT", "NUDGE", "PROPOSAL", "VOTE_RESULT", "LIMIT_APPLIED",
         "MEMBER_JOINED", "MEMBER_LEFT", "MEMBER_LOGOUT",
         "POINTS_AWARDED", "WEEK_RESULT",
-        "GIFT_BOUGHT", "GIFT_RECEIVED"
+        "GIFT_BOUGHT", "GIFT_RECEIVED", "GIFT_REFUNDED", "GIFT_RETURNED"
     )
 
     fun show(ctx: Context, type: String, data: Map<String, String>) {
@@ -48,11 +48,12 @@ internal object GroupNotifications {
             "NUDGE" -> CH_NUDGE to "$groupName · 구성원 알림"
             "PROPOSAL", "VOTE_RESULT", "LIMIT_APPLIED" -> CH_VOTE to "$groupName · 한도 투표"
             "POINTS_AWARDED", "WEEK_RESULT" -> CH_POINTS to "$groupName · 포인트"
-            "GIFT_BOUGHT", "GIFT_RECEIVED" -> CH_POINTS to "$groupName · 선물"
+            "GIFT_BOUGHT", "GIFT_RECEIVED", "GIFT_REFUNDED", "GIFT_RETURNED" -> CH_POINTS to "$groupName · 선물"
             else -> CH_MEMBER to groupName
         }
         val title = data["title"].orEmpty().ifBlank { defaultTitle }
-        val body = data["body"].orEmpty().ifBlank {
+        // 구성원 알림은 보낸 사람·메시지가 오면 앱이 문구를 만든다 (§13). 상단 알림은 한 줄로
+        val body = (if (type == "NUDGE") nudgeBody(data).replace("\n", " ") else data["body"].orEmpty()).ifBlank {
             when (type) {
                 "GROUP_ALERT" -> "구성원이 그룹 한도를 넘었어요"
                 "NUDGE" -> "구성원이 그만 보라고 알림을 보냈어요"
@@ -72,6 +73,15 @@ internal object GroupNotifications {
                 "GIFT_BOUGHT" -> (data["buyerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "구성원이 ") +
                     (data["giftName"]?.takeIf { it.isNotBlank() }?.let { "'$it' 선물을 " } ?: "내 선물을 ") + "가져갔어요. 전달해 주세요"
                 "GIFT_RECEIVED" -> (data["buyerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "구성원이 ") + "선물을 받았다고 확인했어요"
+                // 주고받기 전에 한쪽이 그룹을 나갔을 때 (POINTS_API.md §11-8)
+                //  GIFT_REFUNDED — 판 사람이 나감 → 산 사람이 포인트를 돌려받음
+                "GIFT_REFUNDED" -> (data["ownerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "판 사람이 ") + "그룹을 나가서 " +
+                    (data["giftName"]?.takeIf { it.isNotBlank() }?.let { "'$it' " } ?: "선물 ") + "구매가 취소됐어요" +
+                    (data["price"]?.toIntOrNull()?.let { " · ${it}점을 돌려받았어요" } ?: ". 포인트를 돌려받았어요")
+                //  GIFT_RETURNED — 산 사람이 나감 → 그 거래는 끝난 것으로 치고 목록에서 뺀다 (다시 열지 않는다:
+                //                  이미 전달했는데 "받았어요" 를 안 누르고 나간 경우 판 사람이 또 주게 되므로)
+                "GIFT_RETURNED" -> (data["buyerNickname"]?.takeIf { it.isNotBlank() }?.let { "$it 님이 " } ?: "산 사람이 ") + "그룹을 나가서 " +
+                    (data["giftName"]?.takeIf { it.isNotBlank() }?.let { "'$it' " } ?: "선물 ") + "거래가 끝났어요. 원하면 새 선물을 걸 수 있어요"
                 else -> ""
             }
         }
@@ -111,5 +121,19 @@ internal object GroupNotifications {
         ensure(CH_VOTE, "한도 투표", "제안 등록 · 투표 결과 · 새 한도 적용", NotificationManager.IMPORTANCE_DEFAULT)
         ensure(CH_MEMBER, "구성원 변동", "가입 · 탈퇴 · 로그아웃", NotificationManager.IMPORTANCE_LOW)
         ensure(CH_POINTS, "포인트", "일일 정산 수상 · 주간 결과", NotificationManager.IMPORTANCE_DEFAULT)
+    }
+}
+
+// 구성원 알림(NUDGE) 본문 — 팝업과 상단 알림이 같이 쓴다 (POINTS_API.md §13)
+//   메시지가 있으면   : 정은 님이 메시지를 보냈어요 / "현서야 공부해!!"
+//   보낸 사람만 있으면 : 정은 님이 알림을 보냈어요. 잠깐 쉬어 볼까요?
+//   둘 다 없으면       : 서버 body, 그것도 없으면 기본 문구
+internal fun nudgeBody(data: Map<String, String>): String {
+    val sender = data["senderNickname"].orEmpty().trim()
+    val message = data["message"].orEmpty().trim()
+    return when {
+        message.isNotEmpty() -> (if (sender.isNotEmpty()) "$sender 님이" else "구성원이") + " 메시지를 보냈어요\n\"$message\""
+        sender.isNotEmpty() -> "$sender 님이 알림을 보냈어요. 잠깐 쉬어 볼까요?"
+        else -> data["body"].orEmpty().ifBlank { "구성원이 그만 보라고 알림을 보냈어요" }
     }
 }

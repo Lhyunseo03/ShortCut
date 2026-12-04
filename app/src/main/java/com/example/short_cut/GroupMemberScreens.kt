@@ -18,14 +18,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -116,6 +119,19 @@ internal fun MemberDetailScreen(
     var detail by remember { mutableStateOf<MemberDetail?>(null) }
     var serverNote by remember { mutableStateOf<String?>(null) }
     var nudging by remember { mutableStateOf(false) }
+    // 알림 보내기 — 누르면 메시지 입력창부터 (§13)
+    var showNudge by remember { mutableStateOf(false) }
+    if (showNudge) {
+        NudgeDialog(nickname = row.nickname, busy = nudging, onDismiss = { showNudge = false }) { msg ->
+            nudging = true
+            scope.launch {
+                val res = sendNudge(group.groupId, row.userId, msg)
+                nudging = false
+                showNudge = false
+                Toast.makeText(context, res.error ?: "알림을 보냈어요", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     LaunchedEffect(group.groupId, row.userId) {
         val res = fetchMemberDetail(group.groupId, row.userId)
@@ -202,14 +218,7 @@ internal fun MemberDetailScreen(
             }
             if (!isMe && overHourly) {
                 Button(
-                    onClick = {
-                        nudging = true
-                        scope.launch {
-                            val res = sendNudge(group.groupId, row.userId)
-                            nudging = false
-                            Toast.makeText(context, res.error ?: "알림을 보냈어요", Toast.LENGTH_SHORT).show()
-                        }
-                    },
+                    onClick = { showNudge = true },
                     enabled = !nudging,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(12.dp),
@@ -219,6 +228,38 @@ internal fun MemberDetailScreen(
             Spacer(Modifier.height(8.dp))
         }
     }
+}
+
+// ── 알림 보내기 입력창 (POINTS_API.md §13) — 메시지는 선택. 비우면 기본 문구로 간다 ──
+@Composable
+internal fun NudgeDialog(nickname: String, busy: Boolean, onDismiss: () -> Unit, onSend: (String) -> Unit) {
+    var message by remember { mutableStateOf("") }
+    var over by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("$nickname 님에게 알림 보내기", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("메시지를 적으면 상대 화면에 같이 떠요. 비워도 보낼 수 있어요.", fontSize = 13.sp, color = SubInk)
+                OutlinedTextField(
+                    value = message,
+                    onValueChange = { v -> acceptWithin(NUDGE_MESSAGE_MAX, v.replace("\n", " "), { message = it }, { over = it }) },
+                    label = { Text("메시지 (선택)") },
+                    placeholder = { Text("예: 공부해!!") },
+                    singleLine = true,
+                    enabled = !busy,
+                    isError = over,
+                    supportingText = overLimitHint(over, "메시지는 ${NUDGE_MESSAGE_MAX}자까지만 입력할 수 있어요"),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        // 긍정 버튼(보내기)을 왼쪽에 — AlertDialog 는 dismissButton 을 왼쪽에 그린다
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { onSend(message.trim()) }) { Text(if (busy) "보내는 중…" else "보내기") }
+        },
+        confirmButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("취소") } }
+    )
 }
 
 // ── 그룹 한도 기준 일간 통계 (G6) ───────────────────────────────────────────

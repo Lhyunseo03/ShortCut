@@ -155,10 +155,10 @@ internal fun SettingsRootScreen(
     var nicknameOver by remember { mutableStateOf(false) }   // 20자 넘겨 치려 했는지 (서버 규칙 1~20자)
     var savedNickname by remember { mutableStateOf(initialNickname) }
 
-    // 모드 — 현재는 "normal" 만 지원. "hard" 선택 시 안내 토스트.
-    var appMode by remember {
-        mutableStateOf(prefs.getString("appMode", "normal") ?: "normal")
-    }
+    // 모드 — 일반→하드는 바로, 하드→일반은 다음 주 월요일부터 (POINTS_API.md §12)
+    var appMode by remember { mutableStateOf(effectiveAppMode(context)) }
+    var pendingNormalAt by remember { mutableStateOf(pendingNormalAt(context)) }   // 일반 모드 예약 시각, 없으면 null
+    var confirmNormal by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -212,7 +212,8 @@ internal fun SettingsRootScreen(
         LaunchedEffect(Unit) {
             val res = authedRequest("GET", "/sync?deviceId=${DeviceId.get(context)}")
             res.json?.let { applyServerAppMode(context, it) }
-            appMode = prefs.getString("appMode", "normal") ?: "normal"
+            appMode = effectiveAppMode(context)
+            pendingNormalAt = pendingNormalAt(context)
             // 다른 기기에서 바꾼 닉네임 반영 — 사용자가 지금 입력을 고치는 중이 아닐 때만 입력칸을 바꾼다
             val changed = res.json?.let { applyServerNickname(context, it) } == true
             if (changed && nicknameDraft == savedNickname) {
@@ -231,8 +232,12 @@ internal fun SettingsRootScreen(
                 selected = appMode == "normal",
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    appMode = "normal"
-                    appScope.launch { setAppMode(context, "normal") }   // 로컬 저장 + 다른 기기에도 반영
+                    // 하드 → 일반은 바로 안 바뀐다. 다음 주 월요일부터 적용되는 예약만 한다.
+                    when {
+                        appMode != "hard" -> Unit
+                        pendingNormalAt != null -> Toast.makeText(context, "이미 예약돼 있어요. 다음 주 월요일부터 일반 모드예요", Toast.LENGTH_SHORT).show()
+                        else -> confirmNormal = true
+                    }
                 }
             )
             ModeChip(
@@ -240,10 +245,40 @@ internal fun SettingsRootScreen(
                 selected = appMode == "hard",
                 modifier = Modifier.weight(1f),
                 onClick = {
+                    val hadReservation = pendingNormalAt != null
+                    val wasHard = appMode == "hard"
                     appMode = "hard"
-                    appScope.launch { setAppMode(context, "hard") }   // 로컬 저장 + 다른 기기에도 반영
-                    Toast.makeText(context, "하드 모드 — 시간당 한도를 넘으면 까다로운 팝업이 떠요", Toast.LENGTH_SHORT).show()
+                    pendingNormalAt = null
+                    appScope.launch { setAppMode(context, "hard") }   // 로컬 저장 + 다른 기기에도 반영 (일반 예약도 취소)
+                    when {
+                        hadReservation -> Toast.makeText(context, "일반 모드 예약을 취소했어요", Toast.LENGTH_SHORT).show()
+                        !wasHard -> Toast.makeText(context, "하드 모드 — 시간당 한도를 넘으면 까다로운 팝업이 떠요", Toast.LENGTH_SHORT).show()
+                    }
                 }
+            )
+        }
+        pendingNormalAt?.let { at ->
+            Text(
+                text = "${SimpleDateFormat("M월 d일", Locale.KOREA).format(java.util.Date(at))}(월)부터 일반 모드로 바뀌어요. 하드 모드를 다시 누르면 취소돼요.",
+                fontSize = 13.sp,
+                color = Color(0xFF1565C0)
+            )
+        }
+        if (confirmNormal) {
+            AlertDialog(
+                onDismissRequest = { confirmNormal = false },
+                title = { Text("일반 모드로 바꿀까요?", fontWeight = FontWeight.Bold) },
+                text = { Text("바로 바뀌지 않고 다음 주 월요일부터 적용돼요. 그때까지는 하드 모드예요.") },
+                // 버튼 순서: 예(왼쪽) / 아니요(오른쪽) — AlertDialog 는 dismissButton 을 왼쪽에 그린다
+                dismissButton = {
+                    TextButton(onClick = {
+                        confirmNormal = false
+                        pendingNormalAt = nextMondayStartMs(TrustedClock.now())   // 화면에 먼저 보이고, 서버가 준 시각으로 다시 맞춘다
+                        appScope.launch { setAppMode(context, "normal")?.let { pendingNormalAt = it } }
+                        Toast.makeText(context, "다음 주 월요일부터 일반 모드로 바뀌어요", Toast.LENGTH_SHORT).show()
+                    }) { Text("예") }
+                },
+                confirmButton = { TextButton(onClick = { confirmNormal = false }) { Text("아니요") } }
             )
         }
 

@@ -567,9 +567,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 기기 2대 이상이면 쇼츠 진입 시점부터 1분 주기로 — 이미 예약된 5분 타이머가 울릴 때까지 기다리지 않게 다시 예약.
-        // (1대뿐이면 건드리지 않음 — 진입할 때마다 5분 타이머가 리셋되면 안 되므로)
-        if (outcome.entered && isMultiDevice()) scheduleBatchTimer()
+        // 기기 2대 이상이거나 그룹에 들어가 있으면 쇼츠 진입 시점부터 1분 주기로 — 이미 예약된 5분 타이머가 울릴 때까지 기다리지 않게 다시 예약.
+        // (둘 다 아니면 건드리지 않음 — 진입할 때마다 5분 타이머가 리셋되면 안 되므로)
+        if (outcome.entered && fastUpload()) scheduleBatchTimer()
 
         // 쇼츠 진입 → 미전송분 올리고 /sync 로 계정 전체 카운트를 받아 적용 (D4). 이후 보는 동안 1분마다 반복.
         // (/sync 를 부르면 서버가 다른 기기에 FLUSH 를 보내고, 그 기기 업로드 후 COUNT_UPDATED 가 이쪽으로 온다)
@@ -703,6 +703,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
     private suspend fun collectGroupHits(hourlyNow: Int, dailyNow: Int): List<GroupHit> {
         val groups = try { groupLimitDao.getAll() } catch (_: Exception) { return emptyList() }
+        // 그룹에 들어가 있는지 기억해 둔다 (1분 배치 판정용). 방금 그룹이 생겼으면 타이머를 바로 1분 주기로 다시 건다.
+        val nowInGroup = groups.isNotEmpty()
+        if (nowInGroup != inGroup) {
+            inGroup = nowInGroup
+            if (nowInGroup) batchHandler.post { scheduleBatchTimer() }
+        }
         if (groups.isEmpty()) return emptyList()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val hits = ArrayList<GroupHit>()
@@ -773,11 +779,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 return@post
             }
             val groupName = data["groupName"].orEmpty().ifBlank { "그룹" }
-            val title = data["title"].orEmpty().ifBlank { "구성원 알림" }
-            val body = data["body"].orEmpty().ifBlank { "구성원이 그만 보라고 알림을 보냈어요" }
+            // 제목 자리에는 그룹 이름만 ("구성원 알림" 글자는 뺌, 12/4). 본문은 보낸 사람 + 메시지 (§13)
+            val body = com.example.short_cut.nudgeBody(data)
             val view = LayoutInflater.from(this).inflate(R.layout.overlay_popup, null)
-            view.findViewById<TextView>(R.id.popupTitle).text = title
-            view.findViewById<TextView>(R.id.popupMessage).text = groupName + "\n" + body
+            view.findViewById<TextView>(R.id.popupTitle).text = groupName
+            view.findViewById<TextView>(R.id.popupMessage).text = body
             view.findViewById<Button>(R.id.btnStop).apply {
                 text = "확인"
                 setOnClickListener { dismissAllPopups() }
@@ -1045,7 +1051,8 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
     // 사용자가 설정 탭에서 "하드 모드" 선택했는지 확인
     private fun isHardMode(): Boolean {
-        return getSharedPreferences(PREFS, MODE_PRIVATE).getString("appMode", "normal") == "hard"
+        // 일반 모드 예약(하드→일반은 다음 월요일)이 기한을 지났으면 여기서 일반으로 넘어간다
+        return com.example.short_cut.effectiveAppMode(this) == "hard"
     }
 
     private fun showHourlyPopupHard(overage: Int) {
@@ -1996,11 +2003,17 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private fun isMultiDevice(): Boolean =
         getSharedPreferences(PREFS, MODE_PRIVATE).getInt(com.example.short_cut.PK_DEVICE_COUNT, 1) >= 2
 
-    // 배치 타이머 주기(D2): 기기 2대 이상 + 지금 쇼츠를 보는 중이면 1분, 그 외에는 기존대로 5분.
+    // 그룹에 들어가 있는지 — 그룹 한도 캐시(group_limit) 기준. 스크롤마다 collectGroupHits 가 갱신한다.
+    @Volatile private var inGroup = false
+
+    // 1분 배치 대상 — 기기 2대 이상(D2)이거나 그룹에 들어가 있을 때 (그룹 화면에 내 횟수가 빨리 뜨게, 12/4)
+    private fun fastUpload(): Boolean = isMultiDevice() || inGroup
+
+    // 배치 타이머 주기(D2): (기기 2대 이상 또는 그룹 참여 중) + 지금 쇼츠를 보는 중이면 1분, 그 외에는 기존대로 5분.
     // 타이머가 울릴 때마다 다시 계산하므로 쇼츠에서 나가면 다음 주기부터 자동으로 5분으로 돌아간다.
     private fun scheduleBatchTimer() {
         val watching = detectors.any { it.inShortsMode }
-        val delayMs = if (watching && isMultiDevice()) 60 * 1000L else 5 * 60 * 1000L
+        val delayMs = if (watching && fastUpload()) 60 * 1000L else 5 * 60 * 1000L
         batchHandler.removeCallbacks(batchTimerRunnable)   // 중복 예약 방지 — 타이머는 항상 하나만
         batchHandler.postDelayed(batchTimerRunnable, delayMs)
     }
