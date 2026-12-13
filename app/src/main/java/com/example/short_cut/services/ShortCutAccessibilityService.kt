@@ -326,10 +326,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
         pendingPopupType = null
         pendingPopupOverage = 0
         withContext(Dispatchers.Main) { dismissAllPopups() }
-        // 새 계정의 한도 로드
-        if (userId != "unknown") {
-            userLimitDao.getLimit(userId)?.let { hourlyLimit = it.hourlyLimit; dailyLimit = it.dailyLimit }
-        }
+        // 새 계정의 한도 로드. 이 기기에서 처음 쓰는 계정이면 아직 서버에서 받기 전이라 없을 수 있다.
+        // 그때 이전 계정 한도가 남지 않게 기본값으로 둔다 (받아 오면 reloadLimits 로 다시 읽는다).
+        val newLimit = if (userId != "unknown") userLimitDao.getLimit(userId) else null
+        hourlyLimit = newLimit?.hourlyLimit ?: 50
+        dailyLimit = newLimit?.dailyLimit ?: 100
         Log.d(TAG, "userId 변경 감지 → 상태 초기화 ($lastUserId → $userId)")
         // 새 계정의 최근 7일 기록을 서버에서 다시 채운다 (네트워크라 따로 돌림)
         if (userId != "unknown") {
@@ -2143,6 +2144,21 @@ class ShortCutAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             val userId = getSharedPreferences(PREFS, MODE_PRIVATE).getString("userId", "unknown") ?: "unknown"
             resetIfUserChanged(userId)
+        }
+    }
+
+    // 로그인 직후 앱이 한도를 저장한 뒤 호출 - 서비스가 들고 있는 한도를 Room 에서 다시 읽는다.
+    // 서비스가 켜진 채로 계정을 바꾸면 한도를 받기 전에 초기화가 먼저 돌아서, 이게 없으면 자정이나 서비스 재시작 때까지 옛 값으로 팝업이 떴다.
+    fun reloadLimits() {
+        serviceScope.launch {
+            val userId = getSharedPreferences(PREFS, MODE_PRIVATE).getString("userId", "unknown") ?: "unknown"
+            if (userId == "unknown") return@launch
+            resetIfUserChanged(userId)
+            userLimitDao.getLimit(userId)?.let {
+                hourlyLimit = it.hourlyLimit
+                dailyLimit = it.dailyLimit
+                Log.d(TAG, "limit 다시 읽음 - hourly: $hourlyLimit, daily: $dailyLimit")
+            }
         }
     }
 

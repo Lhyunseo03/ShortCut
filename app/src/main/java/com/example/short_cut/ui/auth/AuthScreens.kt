@@ -118,6 +118,7 @@ fun LoginScreen(onLoginSuccess: () -> Unit = {}) {
                         if (limits != null) {
                             // 현재값 + 다음 주 예약까지 그대로 받는다 (다른 기기에서 건 예약 포함)
                             applyServerLimits(context, AppDatabase.getDatabase(context).userLimitDao(), userId, limits)
+                            ShortCutAccessibilityService.instance?.reloadLimits()
                             // 서버에 이미 한도가 있으면 기존 사용자 -> 한도 설정(온보딩) 건너뜀
                             prefs.edit().putBoolean("limitSet_$userId", true).apply()
                             Log.d("Auth", "서버 limit 동기화 — $limits")
@@ -338,6 +339,7 @@ fun LimitOnboardingScreen(onDone: () -> Unit = {}) {
         val server = fetchServerLimits(userId)
         if (server != null) {
             applyServerLimits(context, db.userLimitDao(), userId, server)
+            ShortCutAccessibilityService.instance?.reloadLimits()
             prefs.edit().putBoolean("limitSet_$userId", true).apply()
             onDone(); return@LaunchedEffect
         }
@@ -415,6 +417,7 @@ fun LimitOnboardingScreen(onDone: () -> Unit = {}) {
                         // 이번 주 통계가 새 한도 기준으로 계산되도록 서버에 즉시 반영
                         markLimitDirty(context)
                         pushLocalLimits(context, db.userLimitDao(), userId)
+                        ShortCutAccessibilityService.instance?.reloadLimits()
                         prefs.edit().putBoolean("limitSet_$userId", true).apply()
                         onDone()
                     }
