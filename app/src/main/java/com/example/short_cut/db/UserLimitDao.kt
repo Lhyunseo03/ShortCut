@@ -1,3 +1,5 @@
+// 개인 한도 DAO
+// 조회, 저장, 예약 한도 적용.
 package com.example.short_cut.db
 
 import androidx.room.Dao
@@ -5,23 +7,19 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 
-// @Dao — 이 인터페이스가 DB에 접근하는 함수들의 모음이라는 표시
-// user_limit 테이블에 limit 설정값을 저장하고 조회하는 창구 역할
+// user_limit 테이블 저장/조회
 @Dao
 interface UserLimitDao {
 
-    // limit 설정값 저장
-    // OnConflictStrategy.REPLACE — 같은 userId가 이미 있으면 덮어씀 (업데이트 효과)
+    // limit 저장. 같은 userId 가 이미 있으면 덮어씀
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(userLimit: UserLimit)
 
-    // userId로 limit 설정 조회
-    // 반환값이 null일 수 있음 — 저장된 설정이 없으면 null 반환
+    // userId 로 limit 조회. 저장된 게 없으면 null
     @Query("SELECT * FROM user_limit WHERE userId = :userId LIMIT 1")
     suspend fun getLimit(userId: String): UserLimit?
 
-    // pending 값이 만료된 경우 (pendingEffectiveAt <= now) — pending 을 현재 limit 으로 승격
-    // 호출: limit 을 읽기 직전에 한 번 호출해서 "다음날부터 적용" 변경 예약을 일괄 반영
+    // 예약 시각이 지났으면(pendingEffectiveAt <= now) pending 값을 현재 limit 으로 올린다. limit 을 읽기 직전에 호출
     @Query("""
         UPDATE user_limit
         SET hourlyLimit = COALESCE(pendingHourlyLimit, hourlyLimit),

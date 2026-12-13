@@ -1,3 +1,5 @@
+// 주간 리포트 알림
+// 매주 일요일 저녁 WorkManager 로 이번 주 요약과 다음 주 추천 한도를 알림으로 띄운다.
 package com.example.short_cut.services
 
 import android.Manifest
@@ -22,21 +24,18 @@ import androidx.work.WorkerParameters
 import com.example.short_cut.MainActivity
 import com.example.short_cut.db.AppDatabase
 import com.google.firebase.auth.FirebaseAuth
-import kotlinx.coroutines.tasks.await
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.tasks.await
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 
-// 일요일 저녁 주간 리포트 — 전주 대비 이번 주 스크롤 변화 + 다음 주 데일리 리밋 추천을 알림으로 띄운다.
-// 데이터는 서버 /stats/:userId/daily 에서 14일치(이번주/지난주)를 받아 앱에서 비교·추천 계산.
-// (서버 추가 엔드포인트 없이 기존 /daily 재사용)
-//
-// 추천 공식(점진적 감소): 이번 주 일평균(7일 기준) × 0.9 를 100단위로 반올림, 하한 100.
-//   현재 데일리 리밋보다 낮을 때만 "줄이기"를 제안하고, 그렇지 않으면 현재 값 유지를 권한다.
+// 일요일 저녁 주간 리포트. 전주 대비 이번 주 스크롤 변화와 다음 주 데일리 리밋 추천을 알림으로 띄운다.
+// 서버 /stats/:userId/daily 에서 14일치(이번 주/지난주)를 받아 앱에서 계산한다.
+// 추천값: 이번 주 일평균(7일) * 0.9 를 100단위로 반올림 (최소 100). 지금 리밋보다 낮을 때만 줄이기를 추천한다.
 class WeeklyReportWorker(
     appContext: Context,
     params: WorkerParameters
@@ -47,10 +46,10 @@ class WeeklyReportWorker(
         private const val CHANNEL_ID = "shortcut_weekly_report"
         private const val NOTIF_ID = 9201
 
-        // 홈 화면 편지 아이콘의 빨간 점 — 리포트가 만들어지면 켜고, 리포트 화면을 열면 끈다 (B1)
+        // 홈 화면 편지 아이콘의 빨간 점 - 리포트가 만들어지면 켜고, 리포트 화면을 열면 끈다 (B1)
         const val PK_UNREAD = "weeklyReportUnread"
 
-        // 리포트 화면을 열면 알림(과 앱 아이콘 배지)을 지운다 — 알림을 안 누르고 앱 안에서 연 경우 배지가 남던 문제
+        // 리포트 화면을 열면 알림(과 앱 아이콘 배지)을 지운다 - 알림을 안 누르고 앱 안에서 연 경우 배지가 남던 문제
         fun cancelNotification(ctx: Context) {
             NotificationManagerCompat.from(ctx).cancel(NOTIF_ID)
             ctx.getSharedPreferences("short_cut_prefs", Context.MODE_PRIVATE).edit().putBoolean(PK_UNREAD, false).apply()
@@ -92,7 +91,7 @@ class WeeklyReportWorker(
         val currentDailyLimit = AppDatabase.getDatabase(ctx).userLimitDao()
             .getLimit(userId)?.dailyLimit ?: 100
 
-        // 점진적 감소 추천 — 이번 주 일평균(7일) × 0.9, 100단위 반올림, 하한 100
+        // 추천값 = 이번 주 일평균(7일) * 0.9, 100단위 반올림, 최소 100
         val avgDaily = thisWeekTotal / 7.0
         val recommendedDaily = (Math.round(avgDaily * 0.9 / 100.0).toInt() * 100).coerceAtLeast(100)
         val suggestLower = recommendedDaily < currentDailyLimit
@@ -153,7 +152,7 @@ class WeeklyReportWorker(
     }
 
     private fun notify(ctx: Context, title: String, shortText: String, bigText: String) {
-        // Android 13+ 알림 권한 없으면 표시 불가 — 조용히 생략
+        // Android 13+ 알림 권한 없으면 표시 불가 - 조용히 생략
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -226,7 +225,7 @@ class WeeklyReportWorker(
     }
 }
 
-// 주간 리포트 스케줄러 — 다음 일요일 20:00 으로 unique OneTimeWork 예약(REPLACE).
+// 주간 리포트 스케줄러: 다음 일요일 20:00 으로 unique OneTimeWork 예약(REPLACE).
 // 앱 시작 시 호출해 항상 예약돼 있게 하고, 워커가 끝나면 스스로 다음 주를 재예약한다.
 object WeeklyReportScheduler {
     const val WORK_NAME = "weekly_report"

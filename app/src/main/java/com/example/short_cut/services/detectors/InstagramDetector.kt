@@ -1,3 +1,5 @@
+// Instagram Reels 검출
+// 스크롤 이동량(dy)을 누적해 화면 높이의 90% 를 넘으면 1회로 센다.
 package com.example.short_cut.services.detectors
 
 import android.accessibilityservice.AccessibilityService
@@ -5,29 +7,21 @@ import android.graphics.Rect
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 
-// Instagram Reels 검출.
-//
-// 조사 결과:
-//   - reels feed = com.instagram.android:id/clips_viewer_view_pager (ViewPager).
-//   - TYPE_VIEW_SCROLLED 이벤트는 scrollY 는 항상 0 으로 옴 (누적 픽셀값 안 줌).
-//   - 그러나 scrollDeltaY 는 매 이벤트마다 유효 — 한 swipe 의 fling 이벤트들 dy 합 ≈ H (페이지 높이).
-//     예: H=1952 일 때 swipe 1번 = 865 + 1083 + 4 = 1952px.
-//
-// 알고리즘: dy 를 누적해서 |accumDy| >= H * 0.9 도달 시 1회 카운트, accumDy reset.
-//   - dy=0 SCROLL (진입 시 ViewPager 초기화/포커스 이벤트) 은 무시 — 가짜 카운트 방지.
-//   - debounce 불필요 (누적 방식이라 fling 잔여가 자연스럽게 한 카운트로 묶임).
-//
-// API 36 단말은 Reels inflate 가 늦어 WINDOW_STATE_CHANGED 시점에 노드가 안 보일 수 있음 → fallback 진입 보정.
+// reels 피드는 com.instagram.android:id/clips_viewer_view_pager (ViewPager) 다.
+// TYPE_VIEW_SCROLLED 이벤트의 scrollY 는 항상 0 이고 scrollDeltaY 만 쓸 수 있다.
+// 스와이프 한 번의 dy 를 다 더하면 페이지 높이(H)와 거의 같다. 예: H=1952 일 때 865 + 1083 + 4 = 1952px
+// 그래서 dy 를 누적하다가 |accumDy| >= H * 0.9 가 되면 1회로 세고 accumDy 를 0 으로 돌린다.
+// dy=0 인 SCROLL (진입할 때 ViewPager 초기화/포커스 이벤트) 은 무시한다. 누적 방식이라 debounce 는 필요 없다.
+// API 36 폰은 Reels 화면이 늦게 만들어져서 WINDOW_STATE_CHANGED 때 노드가 안 보일 수 있다 -> 스크롤 이벤트로 진입 보정
 class InstagramDetector : AppDetector(PACKAGE) {
     companion object {
         const val PACKAGE = "com.instagram.android"
         const val REEL_PAGER_ID = "com.instagram.android:id/clips_viewer_view_pager"
-        // 진입 직후 ViewPager inflate/settle 버스트만 거르는 짧은 창.
-        // 과거 1500ms 는 진입 1.5초 안의 첫 스와이프까지 같이 삼켜 "첫 스크롤 씹힘"의 원인이었다.
-        // 가짜 이벤트는 dy==0 필터 + accumDy>=0.9*H 임계값이 이미 걸러주므로 짧게 둬도 안전.
-        // (정확한 값은 실기기 logcat 으로 조정 — 진입 settle 이 더 길면 소폭 늘릴 것)
+        // 진입 직후 ViewPager 가 자리 잡으면서 나오는 이벤트만 거르는 시간.
+        // 예전엔 1500ms 였는데 진입 1.5초 안의 첫 스와이프까지 무시돼서 첫 스크롤이 안 세졌다.
+        // 가짜 이벤트는 dy==0 필터와 0.9*H 기준으로 이미 걸러지니까 짧게 둬도 된다.
         const val NOISE_MS = 400L
-        // 한 페이지 이동으로 인정할 dy 누적 임계값 — H 의 90% (snap 안 끝난 fling 도 충분히 잡힘)
+        // 한 페이지 이동으로 인정할 dy 누적 임계값 - H 의 90% (snap 안 끝난 fling 도 충분히 잡힘)
         const val PAGE_THRESHOLD_NUM = 9
         const val PAGE_THRESHOLD_DEN = 10
         private const val TAG = "ShortCut"
@@ -69,7 +63,7 @@ class InstagramDetector : AppDetector(PACKAGE) {
                 }
                 val dy = event.scrollDeltaY
 
-                // fallback 진입 — WINDOW_STATE 누락 케이스 (API 36 같은 환경)
+                // fallback 진입: WINDOW_STATE 누락 케이스 (API 36 같은 환경)
                 if (!inShortsMode) {
                     if (srcId == REEL_PAGER_ID) {
                         inShortsMode = true
@@ -93,7 +87,7 @@ class InstagramDetector : AppDetector(PACKAGE) {
                     accumDy = 0
                     return Outcome(scrolled = true)
                 }
-                // 아직 누적 중 — 카운트 안 함 (디버그 정보용 로그)
+                // 아직 누적 중: 카운트 안 함 (디버그 정보용 로그)
                 Log.d(TAG, "[IG] dy 누적 dy=$dy accumDy=$accumDy H=$H")
                 return Outcome.NONE
             }

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 하드 모드 variant 2 — 세로 스크롤 그리드. 코드에서 rowsContainer 에 10행 × 2버튼 동적 추가 -->
+<!-- 하드 모드 variant 2 - 세로 스크롤 그리드. 코드에서 rowsContainer 에 10행 x 2버튼 동적 추가 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"

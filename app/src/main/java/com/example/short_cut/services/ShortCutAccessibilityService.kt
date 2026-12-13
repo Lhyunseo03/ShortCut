@@ -1,3 +1,5 @@
+// 접근성 서비스 (핵심 로직)
+// 스크롤 감지 -> 횟수 기록 -> 한도 검사 -> 팝업, 5분 차단. 서버 업로드(재전송 큐), 다중 기기 동기화(/sync), 그룹 한도 벌금도 여기서 처리한다.
 package com.example.short_cut.services
 
 import android.accessibilityservice.AccessibilityService
@@ -6,30 +8,64 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.util.Log
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.short_cut.R
+import com.example.short_cut.api.PK_DEVICE_COUNT
+import com.example.short_cut.api.applyServerAppMode
+import com.example.short_cut.api.applyServerNickname
+import com.example.short_cut.api.authedRequest
+import com.example.short_cut.api.effectiveAppMode
+import com.example.short_cut.api.flushPendingGroupAlerts
+import com.example.short_cut.api.isWaitingGroup
+import com.example.short_cut.api.sendGroupAlert
 import com.example.short_cut.db.AppDatabase
+import com.example.short_cut.db.GroupLimitDao
+import com.example.short_cut.db.ScrollCountRepository
+import com.example.short_cut.db.UserLimitDao
+import com.example.short_cut.services.detectors.InstagramDetector
+import com.example.short_cut.services.detectors.TiktokDetector
+import com.example.short_cut.services.detectors.YoutubeDetector
+import com.example.short_cut.sync.AccountWatch
+import com.example.short_cut.sync.HistoryRestore
+import com.example.short_cut.sync.applyServerLimits
+import com.example.short_cut.util.DeviceId
+import com.example.short_cut.util.TrustedClock
+import com.google.firebase.auth.FirebaseAuth
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 
-// 마지막으로 체크한 hourly 스크롤 횟수 — violation 전송 시 사용
+// 마지막으로 체크한 hourly 스크롤 횟수 - violation 전송 시 사용
 private var lastHourlyCount = 0
 
 class ShortCutAccessibilityService : AccessibilityService() {
@@ -37,7 +73,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
     companion object {
         const val TAG = "ShortCut"
 
-        // 그만보기(Stop) 선택 후 쇼츠 진입 차단 시간 — 5분
+        // 그만보기(Stop) 선택 후 쇼츠 진입 차단 시간 - 5분
         const val STOP_BLOCK_MS = 5 * 60 * 1000L
 
         // hourly limit 초과 후 추가 popup 발생 간격 (10회당)
@@ -46,47 +82,49 @@ class ShortCutAccessibilityService : AccessibilityService() {
         // daily limit 초과 후 추가 popup 발생 간격 (100회당)
         const val DAILY_STEP = 100
 
-        // SharedPreferences 키 — 영구 상태 (서비스 재시작/YT 강제종료 대비)
+        // SharedPreferences 키 - 영구 상태 (서비스 재시작/YT 강제종료 대비)
         const val PREFS = "short_cut_prefs"
         const val PK_DAILY_MILESTONE = "dailyMilestone"        // 직전 popup 트리거된 dailyCount 값 (-1=미발생)
         const val PK_HOURLY_MILESTONE = "hourlyMilestone"      // 직전 popup 트리거된 hourlyCount 값 (-1=미발생)
         const val PK_STOP_UNTIL = "stopUntilMs"                // 쇼츠 진입 차단 만료 시각 (0=차단 없음)
-        const val PK_PENDING_TYPE = "pendingPopupType"         // "daily"/"hourly"/null — 현재 미응답 popup 종류
+        const val PK_PENDING_TYPE = "pendingPopupType"         // "daily"/"hourly"/null - 현재 미응답 popup 종류
         const val PK_PENDING_OVERAGE = "pendingPopupOverage"   // 현재 미응답 popup 의 overage (0,10,20.../0,100,200...)
-        const val PK_TODAY_START = "todayStartMs"              // 마지막으로 처리한 "오늘 0시" — 날짜 롤오버 감지용
+        const val PK_TODAY_START = "todayStartMs"              // 마지막으로 처리한 "오늘 0시" - 날짜 롤오버 감지용
         const val PK_PENDING_USERLOGS = "pendingUserLogs"      // 서버 전송 대기/실패한 userlog 큐 (JSON 배열 [{ts,count}])
         const val PK_PENDING_VIOLATIONS = "pendingViolations"  // 서버 전송 대기/실패한 violation 큐 (JSON 배열)
-        // 서비스가 들고 있는 "계정 전체 기준" 오늘 카운트(서버 합계 반영) — 홈 탭이 로컬 Room 값과 비교해 큰 쪽을 표시
+        // 서비스가 들고 있는 "계정 전체 기준" 오늘 카운트(서버 합계 반영) - 홈 탭이 로컬 Room 값과 비교해 큰 쪽을 표시
         const val PK_SYNCED_DAILY_COUNT = "syncedDailyCount"
         const val PK_SYNCED_DAILY_DAY = "syncedDailyDay"          // 위 값이 어느 날(0시 ms)의 것인지
 
-        // 쇼츠 보는 동안 /sync 호출 주기 (API 스펙 §3)
+        // 스크롤이 이만큼 쌓이면 바로 서버로 보낸다
+        private const val BATCH_SIZE = 10
+
+        // 쇼츠 보는 동안 /sync 호출 주기 (API 스펙 3번)
         const val SYNC_INTERVAL_MS = 60 * 1000L
         // 자정 롤오버 때 어제 통계를 굳히기 전에 다른 기기의 업로드를 기다리는 시간
         const val FINALIZE_DELAY_MS = 90 * 1000L
 
-        // 실행 중인 서비스 인스턴스 — FCM 서비스(같은 프로세스)가 FLUSH 수신 시 즉시 업로드를 요청하는 데 사용.
+        // 실행 중인 서비스 인스턴스: FCM 서비스(같은 프로세스)가 FLUSH 수신 시 즉시 업로드를 요청하는 데 사용.
         // onServiceConnected 에서 설정, onDestroy 에서 해제.
         @Volatile var instance: ShortCutAccessibilityService? = null
             private set
     }
 
-    // ── Room DB ───────────────────────────────────────────────
-    // 스크롤 카운트 읽기/쓰기는 전부 이 저장소를 거친다 (단일 스레드로 직렬화 — 동시 쓰기 경합 방지)
-    private lateinit var scrollCounts: com.example.short_cut.db.ScrollCountRepository
-    private lateinit var userLimitDao: com.example.short_cut.db.UserLimitDao
-    private lateinit var groupLimitDao: com.example.short_cut.db.GroupLimitDao   // 그룹 한도 캐시 (G2 판정용)
+    // ---- Room DB ----
+    // 스크롤 카운트 읽기/쓰기는 전부 이 저장소를 거친다 (단일 스레드로 직렬화 - 동시 쓰기 경합 방지)
+    private lateinit var scrollCounts: ScrollCountRepository
+    private lateinit var userLimitDao: UserLimitDao
+    private lateinit var groupLimitDao: GroupLimitDao   // 그룹 한도 캐시 (G2 판정용)
 
-    // 코루틴 스코프 — DB 작업은 메인 스레드에서 실행하면 안 되므로 별도 스코프 사용
-    // SupervisorJob: 하나의 코루틴이 실패해도 나머지에 영향 없음
+    // DB 작업용 코루틴 스코프 (메인 스레드에서 돌리면 안 됨)
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // ── Limit 설정 ────────────────────────────────────────────
+    // ---- Limit 설정 ----
     private var hourlyLimit = 50
     private var dailyLimit = 100
 
-    // ── 카운터 ────────────────────────────────────────────────
-    // 오늘 총 스크롤 횟수 — 앱 재시작 시 Room DB 에서 복원, 자정 롤오버 시 0으로 재로드
+    // ---- 카운터 ----
+    // 오늘 총 스크롤 횟수: 앱 재시작 시 Room DB 에서 복원, 자정 롤오버 시 0으로 재로드
     private var dailyCount = 0
 
     // 직전 popup 이 발생한 카운트 값. -1 이면 popup 미발생 상태.
@@ -95,7 +133,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private var dailyMilestone = -1
     private var hourlyMilestone = -1
 
-    // 미응답 popup — YT 강제종료 등으로 popup view 가 사라져도 재진입 시 같은 popup 복원
+    // 미응답 popup: YT 강제종료 등으로 popup view 가 사라져도 재진입 시 같은 popup 복원
     // null 이면 미응답 popup 없음
     private var pendingPopupType: String? = null
     private var pendingPopupOverage = 0
@@ -103,29 +141,28 @@ class ShortCutAccessibilityService : AccessibilityService() {
     // 그만보기(Stop) 선택 후 쇼츠 진입 차단 만료 시각 (Unix ms). 0 = 차단 없음.
     private var stopUntilMs = 0L
 
-    // 마지막으로 처리한 "오늘 0시" — 자정 롤오버 감지에 사용
+    // 마지막으로 처리한 "오늘 0시" - 자정 롤오버 감지에 사용
     private var todayStartMs = 0L
 
-    // ── 다중 기기 동기화 (GET /sync) ─────────────────────────
-    // 다른 기기들이 최근 1시간 동안 스크롤한 횟수 — 마지막 /sync 응답값. 시간당 한도 검사 때 로컬 카운트에 더한다.
+    // ---- 다중 기기 동기화 (GET /sync) ----
+    // 다른 기기들이 최근 1시간 동안 스크롤한 횟수 - 마지막 /sync 응답값. 시간당 한도 검사 때 로컬 카운트에 더한다.
     // (로컬 Room 에는 이 기기 스크롤만 있으므로, 이 값을 더해야 계정 전체 기준으로 한도가 걸린다)
     @Volatile private var otherDevicesLastHour = 0
-    // 이 기기가 마지막으로 POST /milestone 한 값 — /sync 로 받은 서버 milestone 이 이 값보다 크면 다른 기기가 더 나간 것
+    // 이 기기가 마지막으로 POST /milestone 한 값 - /sync 로 받은 서버 milestone 이 이 값보다 크면 다른 기기가 더 나간 것
     private var uploadedHourlyMilestone = -1
     private var uploadedDailyMilestone = -1
-    // 다른 기기가 최근 1시간 안에 띄운 시간당 단계 — 슬라이딩 윈도우로 카운트가 잠깐 내려갔다 올라와도
+    // 다른 기기가 최근 1시간 안에 띄운 시간당 단계 - 슬라이딩 윈도우로 카운트가 잠깐 내려갔다 올라와도
     // 이 단계 아래로 milestone 을 낮추지 않는다 (같은 팝업이 두 기기에 한 번씩 뜨는 것 방지)
     private var remoteHourlyFloor = -1
-    // 이 기기에서 사용자가 마지막으로 답한(Stop/계속보기) 단계 — 방금 답한 팝업이 /sync 응답 지연으로 다시 뜨지 않게
+    // 이 기기에서 사용자가 마지막으로 답한(Stop/계속보기) 단계 - 방금 답한 팝업이 /sync 응답 지연으로 다시 뜨지 않게
     private var localAnsweredHourly = -1
     private var localAnsweredDaily = -1
-    // 동시에 두 /sync 가 겹쳐 서로 값을 엎지 않게 — 한 번에 하나만
-    private val isSyncing = java.util.concurrent.atomic.AtomicBoolean(false)
-    // 동기화가 도는 중에 또 요청이 오면 버리지 않고 "끝나면 한 번 더" 로 표시해 둔다.
-    // (그만보기는 /block 과 /milestone 두 요청을 보내고 서버가 각각 푸시를 보낸다. 첫 푸시의 동기화가
-    //  /block 저장 전에 돌고 둘째 푸시가 그 사이 오면, 둘째를 버릴 경우 차단을 1분 뒤에야 받는다)
-    private val syncRequestedAgain = java.util.concurrent.atomic.AtomicBoolean(false)
-    // 쇼츠 보는 동안 1분마다 /sync — 쇼츠에서 나가면 다음 주기에 스스로 멈춘다
+    // 동시에 두 /sync 가 겹쳐 서로 값을 엎지 않게 - 한 번에 하나만
+    private val isSyncing = AtomicBoolean(false)
+    // 동기화 도는 중에 또 요청이 오면 버리지 않고 끝난 뒤 한 번 더 돌린다.
+    // (그만보기는 /block 과 /milestone 두 요청을 보내고 서버가 각각 푸시를 보내는데, 둘째 푸시를 버리면 차단을 1분 뒤에야 받는다)
+    private val syncRequestedAgain = AtomicBoolean(false)
+    // 쇼츠 보는 동안 1분마다 /sync - 쇼츠에서 나가면 다음 주기에 스스로 멈춘다
     private val syncTimerRunnable = object : Runnable {
         override fun run() {
             if (!detectors.any { it.inShortsMode }) return
@@ -134,37 +171,36 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── 앱별 쇼츠 검출기 ──────────────────────────────────────
+    // ---- 앱별 쇼츠 검출기 ----
     // 각 detector 가 자기 앱의 진입/이탈/스크롤 상태를 따로 관리. 메인 서비스는 outcome 만 받아 처리.
     private val detectors = listOf(
-        com.example.short_cut.services.detectors.YoutubeDetector(),
-        com.example.short_cut.services.detectors.InstagramDetector(),
-        com.example.short_cut.services.detectors.TiktokDetector(
-            com.example.short_cut.services.detectors.TiktokDetector.PACKAGE_GLOBAL
+        YoutubeDetector(),
+        InstagramDetector(),
+        TiktokDetector(
+            TiktokDetector.PACKAGE_GLOBAL
         ),
-        com.example.short_cut.services.detectors.TiktokDetector(
-            com.example.short_cut.services.detectors.TiktokDetector.PACKAGE_TRILL
+        TiktokDetector(
+            TiktokDetector.PACKAGE_TRILL
         )
     )
 
-    // ── popup 상태 ────────────────────────────────────────────
+    // ---- popup 상태 ----
     private var isPopupShowing = false
     private var windowManager: WindowManager? = null
-    // popup view 들 — variant 4(stacked) 를 위해 list 로 관리. 단일 popup variant 에서도 list 에 1개로 저장.
+    // popup view 들: variant 4(stacked) 를 위해 list 로 관리. 단일 popup variant 에서도 list 에 1개로 저장.
     private val popupViews = mutableListOf<View>()
-    // 팝업 뒤 전체화면 차단막 — 카드 밖 영역 터치를 흡수해 뒤(유튜브)가 스크롤/터치되지 않게 함.
+    // 팝업 뒤 전체화면 차단막: 카드 밖 영역 터치를 흡수해 뒤(유튜브)가 스크롤/터치되지 않게 함.
     private var scrimView: View? = null
-    // 5분 차단 안내 popup 표시 중 여부 — 쇼츠 이탈(BACK) 로 조기 dismiss 되지 않고 3초 타이머로만 닫히게 구분
+    // 5분 차단 안내 popup 표시 중 여부 - 쇼츠 이탈(BACK) 로 조기 dismiss 되지 않고 3초 타이머로만 닫히게 구분
     private var blockPopupShowing = false
-    // 로그아웃 안내 팝업을 마지막으로 띄운 시각 — 밀어낸 뒤 바로 다시 들어와도 3초 안에는 또 띄우지 않는다
+    // 로그아웃 안내 팝업을 마지막으로 띄운 시각 - 밀어낸 뒤 바로 다시 들어와도 3초 안에는 또 띄우지 않는다
     private var loggedOutPopupAtMs = 0L
-    // 차단 안내 팝업을 마지막으로 띄운 시각 — 스와이프로 다시 띄울 때 3초(팝업이 떠 있는 시간) 안에는 겹쳐 띄우지 않는다
+    // 차단 안내 팝업을 마지막으로 띄운 시각 - 스와이프로 다시 띄울 때 3초(팝업이 떠 있는 시간) 안에는 겹쳐 띄우지 않는다
     private var blockPopupAtMs = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // 화면이 꺼지면(전원 버튼 등) 떠 있던 popup 을 내려서 잠금화면 위에 남지 않게 함.
-    // pending 상태는 그대로 유지 → 잠금 해제 후 타겟 앱에 "다시 진입할 때만" popup 이 복원된다
-    // (다른 앱 전환 처리와 동일한 패턴). detector 의 inShortsMode 도 리셋해야 재진입 시 entered 가 다시 발사됨.
+    // 화면이 꺼지면 떠 있던 팝업을 내린다 (잠금화면 위에 남지 않게).
+    // pending 상태는 그대로 둬서 잠금 해제 후 앱에 다시 들어올 때 팝업이 복원된다. detector 의 inShortsMode 도 리셋해야 재진입이 다시 잡힌다.
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != Intent.ACTION_SCREEN_OFF) return
@@ -173,30 +209,29 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 dismissAllPopups()
             }
             detectors.forEach { if (it.inShortsMode) it.onPackageLeft() }
-            // 화면 꺼짐 → 미전송분 즉시 업로드 (다른 기기의 첫 /sync 조회가 바로 정확하도록)
+            // 화면 꺼짐 -> 미전송분 즉시 업로드 (다른 기기의 첫 /sync 조회가 바로 정확하도록)
             flushIfUnsent("화면 꺼짐")
             stopSyncTimer("화면 꺼짐")
         }
     }
 
-    // 폰 시계가 바뀌었을 때 — 신뢰 시각(TrustedClock)은 서버 기준이라 그대로지만, 로그를 남기고 서버와 한 번 더 맞춘다
+    // 폰 시계가 바뀌었을 때: 신뢰 시각(TrustedClock)은 서버 기준이라 그대로지만, 로그를 남기고 서버와 한 번 더 맞춘다
     private val timeChangedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            Log.w(TAG, "폰 시계 변경 감지 (${intent?.action}) — 신뢰 시각 기준 유지, 폰 시계와 차이 ${com.example.short_cut.TrustedClock.skewMs() / 1000}초")
+            Log.w(TAG, "폰 시계 변경 감지 (${intent?.action}) — 신뢰 시각 기준 유지, 폰 시계와 차이 ${TrustedClock.skewMs() / 1000}초")
             serviceScope.launch { syncFromServer("시계 변경") }
         }
     }
 
-    // ── 배치 전송 ─────────────────────────────────────────────
+    // ---- 배치 전송 ----
     // 현재 쌓이는 중인 배치. batchFirstScrollMs = 이 배치의 첫 스크롤 시각(전송 timestamp 로 사용).
-    // batchAppPkg = 이 배치가 어느 앱에서 발생한 스크롤인지 — 다른 앱 스크롤이 끼면 먼저 flush 후 새 배치 시작
+    // batchAppPkg = 이 배치가 어느 앱에서 발생한 스크롤인지 - 다른 앱 스크롤이 끼면 먼저 flush 후 새 배치 시작
     // (서버에 플랫폼별로 분리 집계되도록).
     private var batchScrollCount = 0
     private var batchFirstScrollMs = 0L
     private var batchAppPkg: String = ""
-    // 마지막으로 감지된 스크롤의 앱 패키지 — violation 전송 시 어느 플랫폼에서 발생했는지 식별용
+    // 마지막으로 감지된 스크롤의 앱 패키지 - violation 전송 시 어느 플랫폼에서 발생했는지 식별용
     @Volatile private var lastScrollPkg: String = ""
-    private val BATCH_SIZE = 10
     private val batchHandler = Handler(Looper.getMainLooper())
     private val batchTimerRunnable = Runnable {
         flushBatch()
@@ -204,17 +239,17 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
     // batchScrollCount/batchFirstScrollMs 와 pending 큐(prefs) 접근을 보호하는 락 (네트워크 I/O 는 락 밖에서 수행)
     private val pendingLock = Any()
-    // 동시에 두 전송이 큐 앞쪽을 중복 제거하지 않도록 — 전송은 한 번에 하나만
-    private val isSending = java.util.concurrent.atomic.AtomicBoolean(false)
+    // 동시에 두 전송이 큐 앞쪽을 중복 제거하지 않도록 - 전송은 한 번에 하나만
+    private val isSending = AtomicBoolean(false)
     // violation 큐 전용 락/전송 가드 (userlog 큐와 독립적으로 동작)
     private val violationLock = Any()
-    private val isSendingViolations = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val isSendingViolations = AtomicBoolean(false)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         val info = AccessibilityServiceInfo().apply {
             eventTypes = AccessibilityEvent.TYPES_ALL_MASK
-            // packageNames 를 비워서 다른 앱 이벤트도 받음 — YT 가 포그라운드에서 벗어나면 popup 만 dismiss
+            // packageNames 를 비워서 다른 앱 이벤트도 받음 - YT 가 포그라운드에서 벗어나면 popup 만 dismiss
             // (pending 상태는 유지되어 YT/쇼츠 재진입 시 popup 복원)
             packageNames = null
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
@@ -227,21 +262,21 @@ class ShortCutAccessibilityService : AccessibilityService() {
         instance = this
 
         val db = AppDatabase.getDatabase(this)
-        scrollCounts = com.example.short_cut.db.ScrollCountRepository.get(this)
+        scrollCounts = ScrollCountRepository.get(this)
         userLimitDao = db.userLimitDao()
         groupLimitDao = db.groupLimitDao()
 
-        com.example.short_cut.TrustedClock.init(this)
-        com.example.short_cut.AccountWatch.init(this)
+        TrustedClock.init(this)
+        AccountWatch.init(this)
         serviceScope.launch {
             initializeOnStart()
         }
 
-        Log.d(TAG, "서비스 연결 | API ${android.os.Build.VERSION.SDK_INT}")
+        Log.d(TAG, "서비스 연결 | API ${Build.VERSION.SDK_INT}")
 
-        // 화면 꺼짐 감지 — ACTION_SCREEN_OFF 는 동적 등록만 가능(매니페스트 불가)
+        // 화면 꺼짐 감지: ACTION_SCREEN_OFF 는 동적 등록만 가능(매니페스트 불가)
         registerReceiver(screenStateReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
-        // 사용자가 설정에서 날짜·시간을 바꾸면 알려 줌 → 서버와 다시 맞춘다 (신뢰 시각은 영향 없지만 로그로 남기고, 아직 못 맞췄으면 지금 맞춤)
+        // 사용자가 설정에서 날짜/시간을 바꾸면 알려 줌 -> 서버와 다시 맞춘다 (신뢰 시각은 영향 없지만 로그로 남기고, 아직 못 맞췄으면 지금 맞춤)
         registerReceiver(timeChangedReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_DATE_CHANGED)
@@ -252,16 +287,16 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     // 로그인 계정이 바뀌었으면(로그아웃 후 다른 계정 로그인) 이전 계정의 흔적을 전부 지운다.
-    // 서비스 시작 때만이 아니라 스크롤 · /sync 때도 확인 — 서비스가 계속 떠 있는 채로 계정만 바뀌는 경우가 있어서.
-    // 안 지우면 이전 계정 스크롤이 새 계정 통계(로컬)에 섞이고, 카운트 · 팝업 단계 · 차단이 새 계정에 이어진다.
+    // 서비스 시작 때만이 아니라 스크롤, /sync 때도 확인 - 서비스가 계속 떠 있는 채로 계정만 바뀌는 경우가 있어서.
+    // 안 지우면 이전 계정 스크롤이 새 계정 통계(로컬)에 섞이고, 카운트, 팝업 단계, 차단이 새 계정에 이어진다.
     private suspend fun resetIfUserChanged(userId: String) {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val lastUserId = prefs.getString("lastUserId", "") ?: ""
         if (userId == lastUserId) return
-        // 기록은 지우지 않는다 — DB 파일이 계정별이라 이 계정의 파일로 갈아타면 이전 계정 기록은 그 파일에 남고,
+        // 기록은 지우지 않는다 - DB 파일이 계정별이라 이 계정의 파일로 갈아타면 이전 계정 기록은 그 파일에 남고,
         // 이 계정이 전에 쓰던 기록은 그대로 돌아온다 (계정을 바꿨다 돌아오면 직전 1시간이 빠지던 문제 해결)
-        val db = com.example.short_cut.db.AppDatabase.getDatabase(this)
-        scrollCounts = com.example.short_cut.db.ScrollCountRepository.get(this)
+        val db = AppDatabase.getDatabase(this)
+        scrollCounts = ScrollCountRepository.get(this)
         userLimitDao = db.userLimitDao()
         groupLimitDao = db.groupLimitDao()
         prefs.edit()
@@ -275,9 +310,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
             .remove(PK_SYNCED_DAILY_DAY)
             .remove(PK_PENDING_USERLOGS)      // 이전 계정의 미전송분은 새 계정 토큰으로 올라가면 안 됨
             .remove(PK_PENDING_VIOLATIONS)
-            .remove(com.example.short_cut.PK_DEVICE_COUNT)
+            .remove(PK_DEVICE_COUNT)
             // 이 계정으로 예전에 복원한 적이 있어도 방금 로컬 기록을 지웠으므로 다시 복원할 수 있게 표시를 지운다
-            // (안 지우면 계정을 바꿨다 돌아왔을 때 폰 안 기록이 빈 채로 남는다 — 실기기에서 확인됨)
+            // (안 지우면 계정을 바꿨다 돌아왔을 때 폰 안 기록이 빈 채로 남는다 - 실기기에서 확인됨)
             .remove("historyRestored_$userId")
             .apply()
         synchronized(pendingLock) { batchScrollCount = 0; batchFirstScrollMs = 0L; batchAppPkg = "" }
@@ -299,7 +334,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         // 새 계정의 최근 7일 기록을 서버에서 다시 채운다 (네트워크라 따로 돌림)
         if (userId != "unknown") {
             serviceScope.launch {
-                if (com.example.short_cut.HistoryRestore.restoreIfNeeded(this@ShortCutAccessibilityService, userId)) {
+                if (HistoryRestore.restoreIfNeeded(this@ShortCutAccessibilityService, userId)) {
                     val fromRoom = scrollCounts.dailyCount(todayStartMs)
                     if (fromRoom > dailyCount) { dailyCount = fromRoom; publishDailyCount() }
                 }
@@ -309,7 +344,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
     // 서비스 시작 시 Room DB / SharedPreferences 에서 상태 복원
     private suspend fun initializeOnStart() {
-        val now = com.example.short_cut.TrustedClock.now()
+        val now = TrustedClock.now()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
 
         // 1주일 이상 된 스크롤 기록 삭제
@@ -321,14 +356,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
         dailyCount = scrollCounts.dailyCount(todayStartMs)
         Log.d(TAG, "오늘 스크롤 복원: $dailyCount")
 
-        // userId 변경 감지 → 다른 유저 데이터 흔적 제거
+        // userId 변경 감지 -> 다른 유저 데이터 흔적 제거
         val userId = prefs.getString("userId", "unknown") ?: "unknown"
         resetIfUserChanged(userId)
 
-        // pending limit 변경 예약이 만료됐으면 promote
-        // [변경됨] promoteExpiredPending → promoteAndSyncLimit:
-        //   서비스 시작 시점에 승격이 일어나면(주말 동안 앱을 안 열었다가 월요일 재시작 등)
-        //   그 순간 서버에도 새 한도를 동기화한다.
+        // 예약된 한도가 시각이 지났으면 적용. 주말 동안 앱을 안 열었다가 월요일에 서비스가 시작되는 경우 여기서 서버에도 올린다.
         promoteAndSyncLimit(userId)
         val userLimit = userLimitDao.getLimit(userId)
         if (userLimit != null) {
@@ -344,7 +376,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         pendingPopupType = prefs.getString(PK_PENDING_TYPE, null)
         pendingPopupOverage = prefs.getInt(PK_PENDING_OVERAGE, 0)
 
-        // milestone 유효성 검증 — count 가 milestone 보다 낮으면 stale 이므로 리셋
+        // milestone 유효성 검증 - count 가 milestone 보다 낮으면 stale 이므로 리셋
         // (자정 롤오버나 hourly 슬라이딩 윈도우로 인해 count 가 줄어든 경우)
         if (dailyMilestone >= 0 && dailyCount < dailyMilestone) {
             dailyMilestone = -1
@@ -366,13 +398,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
         sendPendingUserLogs()
         sendPendingViolations()
 
-        // 재설치/데이터 손실 후 당일 카운트 복원 — 서버 /daily 의 totalScroll 로 시드.
-        // 네트워크 의존이므로 위 로컬 복원/상태저장을 막지 않게 별도 코루틴에서 수행.
+        // 재설치 후 오늘 카운트 복원. 서버 /daily 의 totalScroll 로 채운다 (네트워크라 따로 돌림)
         serviceScope.launch {
             // 재설치 직후(폰 안 기록이 비어 있음)면 서버의 최근 7일 기록으로 Room 을 먼저 채운다
-            // → 홈 탭 · 통계 · 시간당 한도가 0 부터가 아니라 서버 값에서 이어서 쌓인다.
+            // -> 홈 탭, 통계, 시간당 한도가 0 부터가 아니라 서버 값에서 이어서 쌓인다.
             // 위의 "계정 변경 시 전체 삭제" 보다 뒤에서 실행돼야 복원한 기록이 지워지지 않는다.
-            val restored = com.example.short_cut.HistoryRestore
+            val restored = HistoryRestore
                 .restoreIfNeeded(this@ShortCutAccessibilityService, userId)
             if (restored) {
                 val fromRoom = scrollCounts.dailyCount(todayStartMs)
@@ -383,14 +414,13 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // [신규] 재설치/데이터 손실 시 당일 카운트 복원 — 서버 GET /stats/:userId/daily 의 totalScroll 로 시드.
-    // 서버가 canonical 이므로(통계 source of truth) 로컬보다 크면 그 값으로 올린다 → 한도 차단이 0 부터 다시 세지 않음.
-    // 로컬보다 작거나 같으면(서버 배치 지연 등) 손대지 않음.
+    // 재설치했을 때 오늘 카운트를 서버 GET /stats/:userId/daily 의 totalScroll 로 복원한다.
+    // 서버 값이 로컬보다 크면 그 값으로 올린다 (한도를 0 부터 다시 세지 않게). 작거나 같으면 그대로 둔다.
     private suspend fun seedDailyCountFromServer(userId: String) {
         if (userId == "unknown") return
-        val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("Asia/Seoul")
-        }.format(java.util.Date(todayStartMs))
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Seoul")
+        }.format(Date(todayStartMs))
         val serverTotal = fetchServerDailyTotal(userId, todayStr) ?: return
         if (serverTotal > dailyCount) {
             Log.d(TAG, "당일 카운트 서버 시드 — local=$dailyCount → server=$serverTotal")
@@ -399,16 +429,16 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // GET /stats/:userId/daily?date= → totalScroll. 실패/없으면 null.
+    // GET /stats/:userId/daily?date= -> totalScroll. 실패/없으면 null.
     private suspend fun fetchServerDailyTotal(userId: String, date: String): Int? {
         return try {
             val token = getFirebaseToken() ?: return null
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val client = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
-            val request = okhttp3.Request.Builder()
+            val request = Request.Builder()
                 .url("https://short-cut-server-production.up.railway.app/stats/$userId/daily?date=$date")
                 .addHeader("Authorization", "Bearer $token")
                 .get()
@@ -418,7 +448,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
             val ok = response.isSuccessful
             response.close()
             if (ok && body != null) {
-                org.json.JSONObject(body).optInt("totalScroll", -1).takeIf { it >= 0 }
+                JSONObject(body).optInt("totalScroll", -1).takeIf { it >= 0 }
             } else {
                 Log.w(TAG, "당일 카운트 시드 GET 실패 — code=${response.code}")
                 null
@@ -429,27 +459,27 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 두 시각이 같은 '시(hour)'(로컬 타임존, 같은 날 같은 시)인지 — 배치가 시 경계를 넘는지 판단용
+    // 두 시각이 같은 '시(hour)'(로컬 타임존, 같은 날 같은 시)인지 - 배치가 시 경계를 넘는지 판단용
     private fun sameHour(a: Long, b: Long): Boolean {
-        val ca = java.util.Calendar.getInstance().apply { timeInMillis = a }
-        val cb = java.util.Calendar.getInstance().apply { timeInMillis = b }
-        return ca.get(java.util.Calendar.YEAR) == cb.get(java.util.Calendar.YEAR) &&
-                ca.get(java.util.Calendar.DAY_OF_YEAR) == cb.get(java.util.Calendar.DAY_OF_YEAR) &&
-                ca.get(java.util.Calendar.HOUR_OF_DAY) == cb.get(java.util.Calendar.HOUR_OF_DAY)
+        val ca = Calendar.getInstance().apply { timeInMillis = a }
+        val cb = Calendar.getInstance().apply { timeInMillis = b }
+        return ca.get(Calendar.YEAR) == cb.get(Calendar.YEAR) &&
+                ca.get(Calendar.DAY_OF_YEAR) == cb.get(Calendar.DAY_OF_YEAR) &&
+                ca.get(Calendar.HOUR_OF_DAY) == cb.get(Calendar.HOUR_OF_DAY)
     }
 
     // 오늘 자정(00:00:00) 타임스탬프 계산
     private fun getStartOfDayTimestamp(): Long {
-        val cal = java.util.Calendar.getInstance()
-        cal.timeInMillis = com.example.short_cut.TrustedClock.now()   // 폰 시계가 아니라 신뢰 시각 기준
-        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
-        cal.set(java.util.Calendar.MINUTE, 0)
-        cal.set(java.util.Calendar.SECOND, 0)
-        cal.set(java.util.Calendar.MILLISECOND, 0)
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = TrustedClock.now()   // 폰 시계가 아니라 신뢰 시각 기준
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
         return cal.timeInMillis
     }
 
-    // 자정 롤오버 처리 — countShorts() 진입 시 매번 호출
+    // 자정 롤오버 처리: countShorts() 진입 시 매번 호출
     // 날짜가 바뀌었으면 dailyCount 와 milestone 을 새 날짜 기준으로 재설정
     private suspend fun handleDayRolloverIfNeeded(now: Long, userId: String) {
         val startToday = getStartOfDayTimestamp()
@@ -457,23 +487,22 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
         Log.d(TAG, "자정 롤오버 감지 → 상태 재설정")
 
-        // 롤오버 전 어제 날짜·limit 스냅샷 후 서버에 통계 확정 저장
-        // (과거 통계에 "그날 적용됐던 한도"가 남도록 — 현재 한도로 덮이지 않게)
-        val yesterdayDate = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("Asia/Seoul")
-        }.format(java.util.Date(todayStartMs))
+        // 롤오버 전 어제 날짜/limit 스냅샷 후 서버에 통계 확정 저장
+        // (과거 통계에 "그날 적용됐던 한도"가 남도록 - 현재 한도로 덮이지 않게)
+        val yesterdayDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Seoul")
+        }.format(Date(todayStartMs))
         val snapHourly = hourlyLimit
         val snapDaily  = dailyLimit
-        // [다중 기기] 어제 통계는 서버가 finalize 때 한 번 굳히고 다시 계산하지 않는다.
-        //   다른 기기가 아직 안 올린 어제 스크롤이 있으면 영영 빠지므로, 먼저 /sync 를 불러 다른 기기에 FLUSH 를 보내고
-        //   업로드될 시간을 준 뒤 finalize 한다. (서버가 늦게 온 로그로 캐시를 다시 계산하게 되면 이 대기는 없애도 됨)
+        // 어제 통계는 서버가 finalize 때 한 번만 계산한다. 다른 기기가 아직 안 올린 어제 스크롤이 있으면 빠지니까
+        // 먼저 /sync 를 불러 다른 기기에 FLUSH 를 보내고 업로드될 시간을 준 뒤 finalize 한다.
         serviceScope.launch {
             syncFromServer("자정 롤오버 — 다른 기기 FLUSH")
             kotlinx.coroutines.delay(FINALIZE_DELAY_MS)
             finalizeStats(userId, yesterdayDate, snapHourly, snapDaily)
         }
 
-        // 날짜가 바뀌기 전에 이전 날 배치를 먼저 flush — batchFirstScrollMs(이전 날 시각)로 전송돼
+        // 날짜가 바뀌기 전에 이전 날 배치를 먼저 flush - batchFirstScrollMs(이전 날 시각)로 전송돼
         // 어제 스크롤이 어제 날짜로 집계됨
         flushBatch()
         todayStartMs = startToday
@@ -486,10 +515,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
             if (stale.isNotEmpty()) p.edit().apply { stale.forEach { remove(it) } }.apply()
         }
 
-        // pending limit 변경이 있었다면 새 날짜에 맞춰 적용
-        // [변경됨] promoteExpiredPending → promoteAndSyncLimit:
-        //   자정 롤오버(특히 월요일 0시)에 승격이 일어나면 그 순간 서버도 동기화한다.
-        //   ← 이 케이스가 "다음 주 월요일부터 적용"이 실제 발생하는 핵심 지점.
+        // 예약된 한도가 있으면 새 날짜에 맞춰 적용. 월요일 0시에 여기서 승격되고 서버에도 올라간다.
         promoteAndSyncLimit(userId)
         userLimitDao.getLimit(userId)?.let {
             hourlyLimit = it.hourlyLimit
@@ -499,10 +525,10 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        val now = com.example.short_cut.TrustedClock.now()
+        val now = TrustedClock.now()
         val pkg = event.packageName?.toString()
 
-        // 자기 자신/시스템 이벤트는 무시 — popup 이 띄워지면서 발생하는 이벤트(TYPE_ACCESSIBILITY_OVERLAY 등),
+        // 자기 자신/시스템 이벤트는 무시 - popup 이 띄워지면서 발생하는 이벤트(TYPE_ACCESSIBILITY_OVERLAY 등),
         // "android" 시스템 이벤트, SystemUI (잠금화면/알림창) 는 우리 상태 변화로 잘못 해석하지 않기 위해 제외.
         val ownPackage = packageName
         val isTransientEvent = pkg == null || pkg == ownPackage || pkg == "android" ||
@@ -514,15 +540,15 @@ class ShortCutAccessibilityService : AccessibilityService() {
         if (detector == null) {
             // self/system 이벤트는 조용히 무시
             if (isTransientEvent) return
-            // 지원 안 하는 다른 앱으로 전환된 경우 — popup 만 숨기고 모든 detector 의 모드 리셋
+            // 지원 안 하는 다른 앱으로 전환된 경우 - popup 만 숨기고 모든 detector 의 모드 리셋
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                // 3초 자동 닫힘 안내 팝업(차단 안내·로그아웃 안내)은 홈으로 밀어낸 직후 런처 창 이벤트로 지워지지 않게 둔다
+                // 3초 자동 닫힘 안내 팝업(차단 안내/로그아웃 안내)은 홈으로 밀어낸 직후 런처 창 이벤트로 지워지지 않게 둔다
                 if (popupViews.isNotEmpty() && !blockPopupShowing) {
                     Log.d(TAG, "다른 앱($pkg) 전환 → popup 숨김 (pending 유지)")
                     dismissAllPopups()
                 }
                 detectors.forEach { if (it.inShortsMode) it.onPackageLeft() }
-                // 홈/다른 앱 전환 → 미전송분 즉시 업로드
+                // 홈/다른 앱 전환 -> 미전송분 즉시 업로드
                 flushIfUnsent("다른 앱($pkg) 전환")
                 stopSyncTimer("다른 앱 전환")
             }
@@ -532,13 +558,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
         // detector 에 위임
         val outcome = detector.onEvent(this, event)
 
-        // 5분 차단 기간 중 — 쇼츠/릴스 진입(entered) 또는 안에서 스와이프(scrolled) 할 때마다 BACK 으로 밀어냄.
-        // popup 은 진입할 때, 그리고 진입 신호 없이 스와이프로 밀려날 때도 띄운다 (11/19).
-        //   인스타는 그만보기 때 BACK 으로 릴스만 닫는데, 이때 릴스 이탈이 감지되지 않으면 inShortsMode 가 켜진 채로 남는다.
-        //   그러면 릴스 탭에 다시 들어와도 entered 가 안 와서, 팝업 없이 스와이프마다 BACK 만 나갔다 (차단은 되는데 안내가 없던 문제).
-        // CONTENT_CHANGED 같은 outcome=NONE 이벤트로는 BACK 발사 안 함
-        // (예전 코드처럼 모든 이벤트에 BACK 발사하면 IG 일반 피드 진입할 때 잠깐 노출되는 reel_pager 노드까지
-        //  잡혀서 BACK 무한 루프로 앱 자체에 못 들어가는 문제 발생 → outcome 기반으로 정확히 쇼츠 행위 시에만 차단).
+        // 5분 차단 중에는 쇼츠/릴스에 들어오거나(entered) 안에서 넘길 때(scrolled)마다 BACK 으로 내보낸다.
+        // 팝업은 들어올 때, 그리고 진입 신호 없이 스와이프로 밀려날 때도 띄운다 (11/19).
+        // 인스타는 그만보기 때 BACK 으로 릴스만 닫는데, 릴스 이탈이 감지 안 되면 inShortsMode 가 켜진 채로 남아서
+        // 다시 들어와도 entered 가 안 오고 팝업 없이 BACK 만 나갔다.
+        // outcome 이 NONE 인 이벤트(CONTENT_CHANGED 등)에는 BACK 을 안 보낸다. 모든 이벤트에 보냈더니 인스타 일반 피드에서
+        // 잠깐 보이는 reel_pager 노드까지 잡혀서 BACK 이 계속 나가 앱에 못 들어갔다.
         if (detector.inShortsMode && now < stopUntilMs) {
             if (outcome.entered || (outcome.scrolled && now - blockPopupAtMs > 3_000L)) {
                 val remaining = ((stopUntilMs - now) / 1000).toInt() + 1
@@ -552,9 +577,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 로그아웃 상태 — 보호는 계속된다 (9주차). 쇼츠/릴스에 들어가거나 넘기면 "로그인하면 볼 수 있어요" 안내 후 밀어낸다.
-        // 카운트·업로드·한도 팝업은 전부 건너뛴다 (미로그인이면 기록을 만들지 않는 기존 규칙 그대로).
-        // 인스타는 릴스 화면만 닫고(BACK) 피드·DM 은 그대로 쓸 수 있게, YT/TikTok 은 HOME.
+        // 로그아웃 상태: 보호는 계속된다. 쇼츠/릴스에 들어가거나 넘기면 "로그인하면 볼 수 있어요" 안내 후 밀어낸다.
+        // 카운트/업로드/한도 팝업은 전부 건너뛴다 (미로그인이면 기록을 만들지 않는 기존 규칙 그대로).
+        // 인스타는 릴스 화면만 닫고(BACK) 피드/DM 은 그대로 쓸 수 있게, YT/TikTok 은 HOME.
         if (detector.inShortsMode && !isLoggedIn()) {
             if (outcome.entered || outcome.scrolled) {
                 if (now - loggedOutPopupAtMs > 3_000L) {
@@ -567,11 +592,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 기기 2대 이상이거나 그룹에 들어가 있으면 쇼츠 진입 시점부터 1분 주기로 — 이미 예약된 5분 타이머가 울릴 때까지 기다리지 않게 다시 예약.
-        // (둘 다 아니면 건드리지 않음 — 진입할 때마다 5분 타이머가 리셋되면 안 되므로)
+        // 기기 2대 이상이거나 그룹에 들어가 있으면 쇼츠 진입 시점부터 1분 주기로 - 이미 예약된 5분 타이머가 울릴 때까지 기다리지 않게 다시 예약.
+        // (둘 다 아니면 건드리지 않음 - 진입할 때마다 5분 타이머가 리셋되면 안 되므로)
         if (outcome.entered && fastUpload()) scheduleBatchTimer()
 
-        // 쇼츠 진입 → 미전송분 올리고 /sync 로 계정 전체 카운트를 받아 적용 (D4). 이후 보는 동안 1분마다 반복.
+        // 쇼츠 진입 -> 미전송분 올리고 /sync 로 계정 전체 카운트를 받아 적용 (D4). 이후 보는 동안 1분마다 반복.
         // (/sync 를 부르면 서버가 다른 기기에 FLUSH 를 보내고, 그 기기 업로드 후 COUNT_UPDATED 가 이쪽으로 온다)
         if (outcome.entered) {
             serviceScope.launch { syncFromServer("쇼츠 진입") }
@@ -579,11 +604,10 @@ class ShortCutAccessibilityService : AccessibilityService() {
             mainHandler.postDelayed(syncTimerRunnable, SYNC_INTERVAL_MS)
         }
 
-        // 미응답 popup 복원 — 다음 두 경우에 즉시 다시 띄운다.
-        //  1) detector 가 진입(entered)을 보고했을 때 (YT/IG: 창 전환으로 진입 감지, 앱 강제종료 후 재진입 등)
-        //  2) [신규] 타겟 앱으로 창이 전환됐을 때 (WINDOW_STATE_CHANGED).
-        //     TikTok 은 진입을 '첫 스크롤'로 감지해서 outcome.entered 가 늦게 떴고, 그래서 홈→재진입 시
-        //     스크롤을 한 번 더 해야 popup 이 떴다. 창 전환만으로도 복원되게 해 돌아오자마자 다시 뜨게 한다.
+        // 미응답 팝업 복원. 아래 두 경우에 바로 다시 띄운다.
+        //  1) detector 가 진입(entered)을 알렸을 때
+        //  2) 타겟 앱으로 창이 바뀌었을 때 (WINDOW_STATE_CHANGED).
+        //     틱톡은 진입을 첫 스크롤로 감지해서, 홈에 갔다 오면 스크롤을 한 번 해야 팝업이 떴다.
         val reenteredTargetWindow = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         if ((outcome.entered || reenteredTargetWindow) && now >= stopUntilMs && popupViews.isEmpty()) {
             pendingPopupType?.let { type ->
@@ -593,12 +617,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
 
         if (outcome.exited) {
-            // 쇼츠 이탈 — popup 숨김 (pending 유지). 차단 안내 popup 은 자체 6초 타이머에 맡김.
+            // 쇼츠 이탈: popup 숨김 (pending 유지). 차단 안내 popup 은 3초 타이머로 닫힘
             if (popupViews.isNotEmpty() && !blockPopupShowing) {
                 Log.d(TAG, "쇼츠 이탈 → popup 숨김 (pending 유지)")
                 dismissAllPopups()
             }
-            // 쇼츠 이탈 → 미전송분 즉시 업로드
+            // 쇼츠 이탈 -> 미전송분 즉시 업로드
             flushIfUnsent("쇼츠 이탈")
             if (!detectors.any { it.inShortsMode }) stopSyncTimer("쇼츠 이탈")
         }
@@ -608,28 +632,27 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // [신규] Detector 의 비동기 지문 재확인 결과(느린 스크롤 복구) — 동기 outcome.scrolled 와 같은 처리.
-    // 동기 경로의 5분 차단(stopUntilMs) 분기를 그대로 적용해야 차단 중 카운트되는 일이 없다.
-    // 호출 시점에 detector 가 이미 inShortsMode 여부/지문 변화/debounce 를 모두 통과시킨 상태.
+    // detector 가 나중에 다시 확인해서 알려 주는 스크롤 (유튜브 느린 스크롤). 바로 감지된 스크롤과 똑같이 처리한다.
+    // 차단 중이면 여기서도 카운트하지 않는다.
     fun onDeferredScroll(appPkg: String) {
-        val now = com.example.short_cut.TrustedClock.now()
+        val now = TrustedClock.now()
         val detector = detectors.firstOrNull { it.packageName == appPkg } ?: return
         if (!detector.inShortsMode) return
         if (now < stopUntilMs) {
-            // 차단 기간 중 — 카운트하지 않고 동기 경로처럼 사용자를 밀어냄
+            // 차단 기간 중: 카운트하지 않고 동기 경로처럼 사용자를 밀어냄
             performGlobalAction(GLOBAL_ACTION_BACK)
             return
         }
         if (!isLoggedIn()) {
-            // 로그아웃 상태 — 동기 경로와 같이 카운트하지 않고 밀어냄
+            // 로그아웃 상태: 동기 경로와 같이 카운트하지 않고 밀어냄
             performGlobalAction(if (appPkg == "com.instagram.android") GLOBAL_ACTION_BACK else GLOBAL_ACTION_HOME)
             return
         }
         countShorts(now, appPkg)
     }
 
-    // 스크롤 한 건 처리 — debounce/noise 검사는 각 detector 가 이미 수행함.
-    // appPkg: 어느 앱(YT/IG/TT)에서 발생한 스크롤인지 — DB 저장용.
+    // 스크롤 한 건 처리: debounce/noise 검사는 각 detector 가 이미 수행함.
+    // appPkg: 어느 앱(YT/IG/TT)에서 발생한 스크롤인지 - DB 저장용.
     private fun countShorts(now: Long, appPkg: String) {
         lastScrollPkg = appPkg
         serviceScope.launch {
@@ -646,9 +669,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
             dailyCount++
             publishDailyCount()
 
-            // 배치 카운터 증가 — BATCH_SIZE(10개) 쌓이면 즉시 서버 전송.
-            // 배치의 첫 스크롤 시각(now)을 timestamp 로 보냄 → 서버가 실제 스크롤 시각 기준으로 집계.
-            // 이번 스크롤이 배치 첫 스크롤과 다른 시(hour)/다른 앱이면 먼저 flush → 한 배치가 두 시간대/두 플랫폼에 안 걸치게.
+            // 배치 카운터 증가. BATCH_SIZE(10개)가 쌓이면 바로 서버로 보낸다.
+            // timestamp 는 배치의 첫 스크롤 시각. 이번 스크롤이 배치 첫 스크롤과 다른 시(hour)나 다른 앱이면 먼저 flush 해서
+            // 한 배치가 두 시간대/두 플랫폼에 걸치지 않게 한다.
             val needFlush = synchronized(pendingLock) {
                 batchScrollCount > 0 && (!sameHour(batchFirstScrollMs, now) || batchAppPkg != appPkg)
             }
@@ -672,10 +695,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
             Log.d(TAG, "스크롤 카운트 — hourly: $hourlyCount/$hourlyLimit (다른 기기 $otherDevicesLastHour), daily: $dailyCount/$dailyLimit")
 
-            // 한도 검사 — 스크롤 직후. (3주차: 서버 /sync 값을 반영한 직후에도 같은 함수를 호출)
-            // 그룹 한도(G2)는 먼저 "이번 스크롤에 단계를 넘은 그룹" 만 모아 두고 (저장·전송은 아직),
-            //   개인 팝업이 뜨면 그 팝업 본문에 그룹 벌금 줄을 붙이고, 개인 팝업이 없으면 그룹 팝업 하나로 모아 띄운다.
-            //   (전엔 개인 50 · 그룹A 51 · 그룹B 52 … 로 스크롤마다 팝업이 연달아 떴음 — 11/3 합침)
+            // 한도 검사. 그룹 한도(G2)는 이번 스크롤에 단계를 넘은 그룹만 먼저 모아 두고,
+            // 개인 팝업이 뜨면 그 본문에 그룹 벌금 줄을 붙이고, 없으면 그룹 팝업 하나로 모아 띄운다.
+            // (전엔 개인 50, 그룹A 51, 그룹B 52 식으로 스크롤마다 팝업이 연달아 떴음. 11/3 에 합침)
             val groupHits = collectGroupHits(hourlyCount, dailyCount)
             val personalPopup = checkLimits(hourlyCount, dailyCount, groupHits)
             if (!personalPopup && groupHits.isNotEmpty()) {
@@ -685,19 +707,18 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── 그룹 한도 (G2) ───────────────────────────────────────────────────
-    // 그룹 한도는 차단하지 않는다. 단계마다 알리고(개인 팝업에 합치거나 그룹 팝업 하나) 서버에 alert(G8 = 포인트 벌금)를 보낸다.
-    // 그룹 한도 검사 — 개인 한도와 같은 단계 방식 (한도, +10 / +100 …). 단계마다 확인 팝업 + /alerts 한 건 (= 포인트 벌금,
-    // 시간당 −10 · 일간 −100, POINTS_API.md §1). 전엔 일간 하루 1번 · 시간당 시(時)마다 1번이었다 (11/1 변경).
-    //   - 단계는 그룹별로 prefs 에 둔다. 일간(groupDailyMs:)은 자정에 지우고, 시간당(groupHourlyMs:)은 슬라이딩 창이라
-    //     카운트가 한도 밑으로 내려가면 -1, 단계보다 낮아지면 그 단계로 내린다 (checkLimits 와 같은 규칙).
-    //   - 한 번에 팝업 하나. 못 띄웠으면(다른 팝업 표시 중) 단계를 저장하지 않아 다음 스크롤에 다시 시도한다.
-    //   - 기기가 두 대면 각자 단계를 세서 같은 단계 alert 가 두 번 갈 수 있다 → 서버가 (그룹·종류·단계·시간) 으로 한 번 더 거른다.
-    // 이번 스크롤에 단계를 넘은 그룹 한도 — 팝업은 안 띄우고 모아만 둔다. 저장·전송은 commitGroupHits 에서.
+    // ---- 그룹 한도 (G2) ----
+    // 그룹 한도는 차단하지 않는다. 단계마다 알리고(개인 팝업에 합치거나 그룹 팝업 하나) 서버에 alert 를 보낸다 (G8 = 포인트 벌금).
+    // 단계 방식은 개인 한도와 같다 (한도, +10 / +100 ...). 벌금은 시간당 -10, 일간 -100 (POINTS_API.md 1번).
+    //  - 단계는 그룹별로 prefs 에 둔다. 일간(groupDailyMs:)은 자정에 지우고, 시간당(groupHourlyMs:)은 카운트가 한도 밑으로
+    //    내려가면 -1, 단계보다 낮아지면 그 단계로 내린다 (checkLimits 와 같은 규칙).
+    //  - 팝업은 한 번에 하나. 못 띄웠으면 단계를 저장하지 않아서 다음 스크롤에 다시 시도한다.
+    //  - 기기가 두 대면 같은 단계 alert 가 두 번 갈 수 있는데 서버가 (그룹, 종류, 단계, 시간)으로 한 번 더 거른다.
+    // 이번 스크롤에 단계를 넘은 그룹 한도. 팝업은 안 띄우고 모아만 둔다. 저장과 전송은 commitGroupHits 에서.
     private data class GroupHit(
         val groupId: String, val name: String, val type: String, val stage: Int, val count: Int,
-        val delta: Int,          // 이 팝업으로 깎이는 점수 (시간당 10 · 일간 100)
-        val waiting: Boolean,    // 대기 중인 그룹 — 서버가 안 깎는다. 문구만 다르게
+        val delta: Int,          // 이 팝업으로 깎이는 점수 (시간당 10, 일간 100)
+        val waiting: Boolean,    // 대기 중인 그룹: 서버가 안 깎는다. 문구만 다르게
         val prefKey: String      // 단계 저장 키
     )
 
@@ -713,15 +734,15 @@ class ShortCutAccessibilityService : AccessibilityService() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val hits = ArrayList<GroupHit>()
         for (g in groups) {
-            val waiting = com.example.short_cut.isWaitingGroup(this, g.groupId)
-            // 일간 — 단계는 자정에 지운다
+            val waiting = isWaitingGroup(this, g.groupId)
+            // 일간: 단계는 자정에 지운다
             if (g.dailyLimit > 0) {
                 val key = "groupDailyMs:${g.groupId}"
                 reachedMilestone(dailyNow, g.dailyLimit, prefs.getInt(key, -1), DAILY_STEP)?.let { stage ->
                     hits += GroupHit(g.groupId, g.name, "daily", stage, dailyNow, 100, waiting, key)
                 }
             }
-            // 시간당 — 슬라이딩 창이라 카운트가 내려가면 단계도 따라 내린다 (checkLimits 와 같은 규칙). 내리는 건 바로 저장
+            // 시간당: 슬라이딩 창이라 카운트가 내려가면 단계도 따라 내린다 (checkLimits 와 같은 규칙). 내리는 건 바로 저장
             if (g.hourlyLimit > 0) {
                 val key = "groupHourlyMs:${g.groupId}"
                 var ms = prefs.getInt(key, -1)
@@ -742,7 +763,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         return hits
     }
 
-    // 팝업을 실제로 띄운 뒤 호출 — 단계 저장 + /alerts (= 포인트 벌금) 전송
+    // 팝업을 실제로 띄운 뒤 호출 - 단계 저장 + /alerts (= 포인트 벌금) 전송
     private fun commitGroupHits(hits: List<GroupHit>) {
         if (hits.isEmpty()) return
         val editor = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -751,7 +772,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         hits.forEach { sendGroupAlertAsync(it.groupId, it.type, it.count, it.stage) }
     }
 
-    // 개인 팝업 본문 밑에 붙는 한 줄 — "그룹 벌금: 테스트 그룹 −10점 · 친구들 −110점"
+    // 개인 팝업 본문 밑에 붙는 한 줄 - "그룹 벌금: 테스트 그룹 −10점 · 친구들 −110점"
     private fun groupNote(hits: List<GroupHit>): String? {
         if (hits.isEmpty()) return null
         val parts = hits.groupBy { it.groupId }.values.map { hs ->
@@ -762,25 +783,23 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     private fun sendGroupAlertAsync(groupId: String, type: String, count: Int, stage: Int) {
-        val at = com.example.short_cut.TrustedClock.now()
-        serviceScope.launch { com.example.short_cut.sendGroupAlert(this@ShortCutAccessibilityService, groupId, type, count, stage, at) }
+        val at = TrustedClock.now()
+        serviceScope.launch { sendGroupAlert(this@ShortCutAccessibilityService, groupId, type, count, stage, at) }
     }
 
-    // 확인 버튼 하나. 차단(5분 진입 금지)은 없지만, 확인을 누르기 전엔 뒤 화면을 못 넘기게 차단막을 깐다 —
-    // 팝업이 떠 있는데 스크롤이 되는 게 어색했음 (10/25). "알리기만 한다"는 그대로: 확인 한 번이면 끝.
-    // 넛지 수신 (G7) — FCM 서비스가 호출. 차단 안내처럼 화면 가운데에 확인 버튼 하나로 띄운다.
-    // 쇼츠를 보고 있지 않아도(홈 화면 · 다른 앱) 접근성 오버레이라 바로 보인다.
-    // 다른 팝업(개인 한도 · 그룹 한도)이 떠 있으면 겹치지 않게 일반 알림으로 보낸다.
+    // 넛지 수신 (G7): FCM 서비스가 호출. 차단 안내처럼 화면 가운데에 확인 버튼 하나로 띄운다.
+    // 쇼츠를 보고 있지 않아도(홈 화면, 다른 앱) 접근성 오버레이라 바로 보인다.
+    // 다른 팝업(개인 한도, 그룹 한도)이 떠 있으면 겹치지 않게 일반 알림으로 보낸다.
     fun showNudgePopup(data: Map<String, String>) {
         mainHandler.post {
             if (popupViews.isNotEmpty()) {
                 Log.d(TAG, "넛지 팝업 보류 — 다른 팝업 표시 중 → 알림으로")
-                com.example.short_cut.GroupNotifications.show(this, "NUDGE", data)
+                GroupNotifications.show(this, "NUDGE", data)
                 return@post
             }
             val groupName = data["groupName"].orEmpty().ifBlank { "그룹" }
-            // 제목 자리에는 그룹 이름만 ("구성원 알림" 글자는 뺌, 12/4). 본문은 보낸 사람 + 메시지 (§13)
-            val body = com.example.short_cut.nudgeBody(data)
+            // 제목 자리에는 그룹 이름만 ("구성원 알림" 글자는 뺌, 12/4). 본문은 보낸 사람 + 메시지 (스펙 13번)
+            val body = nudgeBody(data)
             val view = LayoutInflater.from(this).inflate(R.layout.overlay_popup, null)
             view.findViewById<TextView>(R.id.popupTitle).text = groupName
             view.findViewById<TextView>(R.id.popupMessage).text = body
@@ -795,9 +814,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 띄웠으면 true. 다른 팝업(개인 한도 · 차단 안내)이 떠 있으면 false — 호출부가 다음 스크롤에 다시 시도한다.
-    // 개인 팝업이 없을 때 — 이번 스크롤에 단계를 넘은 그룹들을 한 팝업에. 띄웠으면 true.
-    // 다른 팝업(개인 한도 · 차단 안내)이 떠 있으면 false — 호출부가 저장하지 않아 다음 스크롤에 다시 시도한다.
+    // 그룹 한도 확인 팝업: 개인 팝업이 없을 때, 이번 스크롤에 단계를 넘은 그룹들을 한 팝업에 모아 띄운다. 띄웠으면 true.
+    // 확인 버튼 하나. 차단(5분 진입 금지)은 없지만, 확인을 누르기 전엔 뒤 화면을 못 넘기게 차단막을 깐다.
+    // 다른 팝업(개인 한도, 차단 안내)이 떠 있으면 false - 호출부가 저장하지 않아 다음 스크롤에 다시 시도한다.
     private suspend fun showGroupAckPopup(hits: List<GroupHit>): Boolean =
         withContext(Dispatchers.Main) {
             if (popupViews.isNotEmpty()) {
@@ -818,7 +837,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 text = "확인"
                 setOnClickListener { dismissAllPopups() }
             }
-            // 두 번째 버튼(계속보기) 은 숨긴다 — FrameLayout 으로 감싸져 있어 부모를 숨김
+            // 두 번째 버튼(계속보기) 은 숨긴다 - FrameLayout 으로 감싸져 있어 부모를 숨김
             val ignore = view.findViewById<Button>(R.id.btnIgnore)
             (ignore.parent as? View)?.visibility = View.GONE
             addPopupView(view, standardCenterParams(280))
@@ -826,28 +845,26 @@ class ShortCutAccessibilityService : AccessibilityService() {
             true
         }
 
-    // 한도 검사 — 현재 카운트를 한도와 비교(≥)해서 필요하면 팝업을 띄운다. 팝업을 띄웠으면 true.
+    // 한도 검사: 현재 카운트를 한도와 비교(>=)해서 필요하면 팝업을 띄운다. 팝업을 띄웠으면 true.
     // 스크롤할 때마다 호출되고, 카운트가 다른 경로(서버 동기화 등)로 바뀐 직후에도 그대로 호출할 수 있다.
-    // hourly 팝업이 뜨면 daily 는 이번에 검사하지 않는다(팝업은 한 번에 하나) — 기존 동작 그대로.
+    // hourly 팝업이 뜨면 daily 는 이번에 검사하지 않는다(팝업은 한 번에 하나) - 기존 동작 그대로.
     // groupHits = 이번 스크롤에 단계를 넘은 그룹들 (collectGroupHits). 개인 팝업이 뜨면 본문에 같이 적고 그 자리에서 commit 한다.
     private suspend fun checkLimits(hourlyNow: Int, dailyNow: Int, groupHits: List<GroupHit> = emptyList()): Boolean {
-        // hourly milestone 하향 조정 — 슬라이딩 윈도우로 카운트가 줄면 milestone 도 따라 낮춘다.
-        //  (예전엔 "한도 미만으로 떨어졌을 때만" 리셋해서, 한도 위에서 카운트가 줄었다 다시 오르는
-        //   binge 중에는 milestone 이 높은 값에 stuck 돼 재경고가 안 뜨던 문제가 있었음.)
-        //  - 한도 미만으로 떨어지면 완전 리셋(-1): 다음에 다시 limit 도달 시 "첫 팝업"부터.
-        //  - 한도 이상이지만 현재 카운트가 milestone 보다 낮아졌으면, 현재 카운트의 step 레벨로 낮춤
-        //    → 거기서 다시 STEP 만큼 오르면 재경고. (예: limit50, 63→milestone60 후 55로 감소 → milestone50,
-        //       다시 60 도달 시 재경고)
+        // 슬라이딩 윈도우로 카운트가 줄면 hourly milestone 도 따라 낮춘다.
+        // 예전엔 한도 밑으로 떨어졌을 때만 리셋해서, 한도 위에서 카운트가 줄었다 다시 오르면 milestone 이 높은 값에 걸려 팝업이 안 떴다.
+        //  - 한도 밑으로 떨어지면 -1 로 리셋 (다음에 한도에 닿으면 첫 팝업부터)
+        //  - 한도 이상인데 카운트가 milestone 보다 낮아졌으면 현재 카운트의 단계로 낮춘다
+        //    (예: limit 50, 63 에서 milestone 60 -> 55 로 줄면 milestone 50 -> 다시 60 이 되면 팝업)
         if (hourlyMilestone >= 0) {
             if (hourlyNow < hourlyLimit) {
                 hourlyMilestone = -1
                 remoteHourlyFloor = -1
                 localAnsweredHourly = -1
                 savePersistedState()
-                postMilestone(answered = false)   // 슬라이딩 윈도우로 한도 아래로 내려감 → 서버도 -1 로 (스펙: 리셋 허용)
+                postMilestone(answered = false)   // 슬라이딩 윈도우로 한도 아래로 내려감 -> 서버도 -1 로 (스펙: 리셋 허용)
             } else if (hourlyNow < hourlyMilestone) {
-                // 다른 기기가 이미 띄운 단계(remoteHourlyFloor) 아래로는 내리지 않는다 — 기기를 옮기는 사이 창이 조금 흘러
-                // 카운트가 40→35 로 내려갔다 40 이 되면, 같은 40 팝업이 이 기기에서 또 뜨던 문제
+                // 다른 기기가 이미 띄운 단계(remoteHourlyFloor) 아래로는 내리지 않는다 - 기기를 옮기는 사이 창이 조금 흘러
+                // 카운트가 40->35 로 내려갔다 40 이 되면, 같은 40 팝업이 이 기기에서 또 뜨던 문제
                 val stepLevel = maxOf(hourlyLimit + ((hourlyNow - hourlyLimit) / HOURLY_STEP) * HOURLY_STEP, remoteHourlyFloor)
                 if (stepLevel < hourlyMilestone) {
                     hourlyMilestone = stepLevel
@@ -886,10 +903,10 @@ class ShortCutAccessibilityService : AccessibilityService() {
         return false
     }
 
-    // ── 개입 상태 업로드 (스펙 §4) — 다른 기기가 /sync 로 받아 같은 팝업 생략 · 같은 시각까지 차단 ──
+    // 개입 상태 업로드 (스펙 4번) - 다른 기기가 /sync 로 받아 같은 팝업 생략, 같은 시각까지 차단
     // 실패해도 재시도하지 않음: 다음 팝업/Stop 때 다시 올라가고, 그 사이엔 로컬 동작에 영향 없음.
     // answered=false: 팝업을 띄웠다(다른 기기는 같은 단계 팝업 생략). answered=true: 사용자가 답했다(Stop/계속보기)
-    // → 서버가 lastAnsweredMilestone 갱신 + 다른 기기에 COUNT_UPDATED → 그 기기에 남은 같은 팝업이 닫힌다.
+    // -> 서버가 lastAnsweredMilestone 갱신 + 다른 기기에 COUNT_UPDATED -> 그 기기에 남은 같은 팝업이 닫힌다.
     private fun postMilestone(answered: Boolean) {
         val h = hourlyMilestone
         val d = dailyMilestone
@@ -897,60 +914,28 @@ class ShortCutAccessibilityService : AccessibilityService() {
         uploadedHourlyMilestone = h
         uploadedDailyMilestone = d
         serviceScope.launch {
-            val body = org.json.JSONObject()
-                .put("deviceId", com.example.short_cut.DeviceId.get(this@ShortCutAccessibilityService))
+            val body = JSONObject()
+                .put("deviceId", DeviceId.get(this@ShortCutAccessibilityService))
                 .put("hourly", h).put("daily", d)
                 .put("answered", answered)
-            val res = com.example.short_cut.authedRequest("POST", "/milestone", body)
+            val res = authedRequest("POST", "/milestone", body)
             Log.d(TAG, "POST /milestone hourly=$h daily=$d answered=$answered → ${res.code}")
         }
     }
 
     private fun postBlock(blockUntil: Long) {
         serviceScope.launch {
-            val body = org.json.JSONObject()
-                .put("deviceId", com.example.short_cut.DeviceId.get(this@ShortCutAccessibilityService))
+            val body = JSONObject()
+                .put("deviceId", DeviceId.get(this@ShortCutAccessibilityService))
                 .put("blockUntil", blockUntil)
-            val res = com.example.short_cut.authedRequest("POST", "/block", body)
+            val res = authedRequest("POST", "/block", body)
             Log.d(TAG, "POST /block until=$blockUntil → ${res.code}")
         }
     }
 
-    // 서버가 준 milestone 값을 받아도 되는지.
-    //  - 서버가 기록 시각(at)을 주면: 시간당은 최근 1시간 안, 일간은 오늘 것만 받는다 (정확).
-    //  - 시각이 없으면: 현재 카운트로 도달 가능한 단계까지만 받는다 (그보다 높으면 낡은 값으로 본다).
-    //    한계: 기기를 옮기는 사이 창이 흘러 40→35 가 되면 방금 띄운 40 도 버려져 같은 팝업이 한 번 더 뜰 수 있다.
-    //    반대로 느슨하게 하면(2단계 위까지 허용) 한 시간 전의 60 을 받아 50 팝업이 아예 안 뜨는데(실기기 재현),
-    //    "안 뜨는 것" 보다 "한 번 더 뜨는 것" 이 낫다. 정확한 판단은 서버가 시각(At)을 주면 된다.
-    private fun acceptRemoteMilestone(value: Int, at: Long, stageNow: Int, limit: Int, step: Int, freshMs: Long, now: Long): Int {
-        if (value < 0) return -1
-        if (at > 0) return if (now - at <= freshMs) value else -1
-        return if (value <= stageNow) value else -1
-    }
+    // ---- Popup 빌더 ----
 
-    // 카운트가 지금 도달해 있는 단계 (limit, limit+step, ...). 한도 미만이면 -1.
-    private fun stageOf(count: Int, limit: Int, step: Int): Int =
-        if (limit <= 0 || count < limit) -1 else limit + ((count - limit) / step) * step
-
-    // 이번에 팝업을 띄워야 하는 milestone 값. 아직 아니면 null. (hourly/daily 공통 — 비교는 전부 ≥)
-    //  - milestone = -1 (오늘/이번 윈도우 첫 팝업, 또는 서비스 재시작 · 슬라이딩 윈도우 리셋 직후):
-    //    카운트가 이미 limit+N*STEP 이상이면 가장 가까운 STEP 배수로 맞춘다.
-    //    (아니면 limit → limit+STEP → ... 까지 매 스크롤마다 popup 폭주)
-    //  - milestone ≥ 0: 직전 팝업에서 STEP 만큼 더 올라야 다음 팝업.
-    //    스크롤은 1씩 오르므로 결과는 항상 milestone+STEP — 기존과 동일.
-    //    카운트가 한 번에 여러 STEP 을 건너뛴 경우(서버 동기화로 값이 점프)에는 현재 단계로 바로 맞춰서
-    //    팝업이 1번만 뜬다. (아니면 이후 스크롤마다 밀린 단계 수만큼 팝업이 연달아 뜸)
-    private fun reachedMilestone(count: Int, limit: Int, milestone: Int, step: Int): Int? {
-        if (count < limit) return null
-        if (milestone < 0) return limit + ((count - limit) / step) * step
-        val next = milestone + step
-        if (count < next) return null
-        return next + ((count - next) / step) * step
-    }
-
-    // ── Popup 빌더 ────────────────────────────────────────────
-
-    // 개인 팝업 본문 밑에 붙일 그룹 벌금 줄 — checkLimits 가 showLimitPopup 직전에 넣고 직후에 비운다.
+    // 개인 팝업 본문 밑에 붙일 그룹 벌금 줄 - checkLimits 가 showLimitPopup 직전에 넣고 직후에 비운다.
     // buildPopupTexts 는 showLimitPopup 안에서 (mainHandler.post 전에) 동기로 불리므로 그 사이에만 살아 있으면 된다.
     @Volatile private var popupGroupNote: String? = null
 
@@ -985,7 +970,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 한도 초과 popup — type 과 모드(normal/hard) 에 따라 다른 popup 으로 분기
+    // 한도 초과 popup: type 과 모드(normal/hard) 에 따라 다른 popup 으로 분기
     // hard 모드 + hourly 만 3단계 하드 popup. daily 와 normal 모드는 표준 popup.
     private fun showLimitPopup(type: String, overage: Int) {
         if (type == "hourly" && isHardMode()) {
@@ -1012,11 +997,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 로그인 여부 — 로그아웃하면 DeviceApi.clearAccountLocalState 가 prefs 의 userId 를 지운다
+    // 로그인 여부: 로그아웃하면 DeviceApi.clearAccountLocalState 가 prefs 의 userId 를 지운다
     private fun isLoggedIn(): Boolean =
         getSharedPreferences(PREFS, MODE_PRIVATE).getString("userId", null) != null
 
-    // 로그아웃 안내 popup — 버튼 없이 3초 후 자동 dismiss (밀어내기는 호출부에서 수행)
+    // 로그아웃 안내 popup: 버튼 없이 3초 후 자동 dismiss (밀어내기는 호출부에서 수행)
     private fun showLoggedOutPopup() {
         mainHandler.post {
             dismissAllPopups()
@@ -1030,7 +1015,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 5분 차단 안내 popup — 버튼 없이 3초 후 자동 dismiss (튕겨내기[BACK]는 호출부에서 그대로 수행)
+    // 5분 차단 안내 popup: 버튼 없이 3초 후 자동 dismiss (튕겨내기[BACK]는 호출부에서 그대로 수행)
     private fun showBlockPopup(remainingSec: Int) {
         mainHandler.post {
             dismissAllPopups()
@@ -1044,33 +1029,33 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── 하드 모드 — hourly 전용, 3단계 ──────────
+    // ---- 하드 모드: hourly 전용, 3단계 ----
     //   1단계 (처음 초과, overage == 0): 일반 팝업 (normal 모드와 동일)
     //   2단계 (초과 ~ 2배 이하, 0 < overage <= hourlyLimit): 수학(variant 6) 제외한 variant 1~5 중 랜덤
     //   3단계 (2배 초과, overage > hourlyLimit): 수학 문제(variant 6) 만
 
     // 사용자가 설정 탭에서 "하드 모드" 선택했는지 확인
     private fun isHardMode(): Boolean {
-        // 일반 모드 예약(하드→일반은 다음 월요일)이 기한을 지났으면 여기서 일반으로 넘어간다
-        return com.example.short_cut.effectiveAppMode(this) == "hard"
+        // 일반 모드 예약(하드->일반은 다음 월요일)이 기한을 지났으면 여기서 일반으로 넘어간다
+        return effectiveAppMode(this) == "hard"
     }
 
     private fun showHourlyPopupHard(overage: Int) {
         // overage = (현재 시간당 카운트 - hourlyLimit). 첫 초과 팝업은 overage == 0.
-        // "2배 초과" = overage > hourlyLimit (카운트 > 2 × hourlyLimit ⟺ hourlyLimit + overage > 2 × hourlyLimit)
+        // "2배 초과" = overage > hourlyLimit (카운트 = hourlyLimit + overage 가 2 * hourlyLimit 보다 큼)
         when {
             overage == 0 -> {
-                // 1단계 — 처음 초과: 일반 팝업
+                // 1단계: 처음 초과: 일반 팝업
                 Log.d(TAG, "하드 모드 hourly popup — 첫 초과 → 일반 팝업")
                 showLimitPopupNormal("hourly", overage)
             }
             overage > hourlyLimit -> {
-                // 3단계 — limit 2배 초과: 수학 문제만
+                // 3단계: limit 2배 초과: 수학 문제만
                 Log.d(TAG, "하드 모드 hourly popup — 2배 초과 → 수학(variant 6)")
                 showHardMath(overage)
             }
             else -> {
-                // 2단계 — 초과 ~ 2배 이하 추가 팝업: 수학 제외 1~5 랜덤
+                // 2단계: 초과 ~ 2배 이하 추가 팝업: 수학 제외 1~5 랜덤
                 val variant = (1..5).random()
                 Log.d(TAG, "하드 모드 hourly popup — 추가 팝업 → variant=$variant")
                 when (variant) {
@@ -1084,7 +1069,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 1 — 계속보기 버튼 60초 카운트다운 후 활성화 ──────
+    // ---- Variant 1: 계속보기 버튼이 60초 카운트다운 뒤에 켜짐 ----
     private fun showHardCountdown(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
@@ -1111,7 +1096,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
             addPopupView(view, standardCenterParams(280))
 
-            // 1초마다 카운트다운 — popup 이 dismiss 되면 중단
+            // 1초마다 카운트다운: popup 이 dismiss 되면 중단
             val tickRunnable = object : Runnable {
                 var remaining = 60
                 override fun run() {
@@ -1131,8 +1116,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 2 — 세로 스크롤. 처음엔 일반 팝업과 똑같은 크기/버튼 위치로 보이되 둘 다 "그만보기"(=stop).
-    //   ScrollView 높이를 딱 한 줄로 고정해 첫 줄만 노출 → 아래로 스크롤하면 나오는 줄들 중 1곳에만 진짜 계속보기. ──
+    // ---- Variant 2: 세로 스크롤 ----
+    // 처음엔 일반 팝업과 같은 크기/버튼 위치인데 둘 다 "그만보기"(=stop) 다.
+    // ScrollView 높이를 한 줄로 고정해서 첫 줄만 보이고, 아래로 스크롤하면 나오는 줄 중 한 곳에만 진짜 계속보기가 있다.
     private fun showHardVerticalGrid(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
@@ -1145,12 +1131,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
             val density = resources.displayMetrics.density
             val rowCount = 10
-            // 진짜 계속보기 — 첫 줄(0)은 제외, 1..9 줄 중 한 곳의 좌/우 랜덤
+            // 진짜 계속보기: 첫 줄(0)은 제외, 1..9 줄 중 한 곳의 좌/우 랜덤
             val realRow = (1 until rowCount).random()
             val realRight = (0..1).random() == 1
 
-            val red = android.graphics.Color.parseColor("#FF4444")   // 일반 팝업 그만보기 색(왼쪽)
-            val gray = android.graphics.Color.parseColor("#888888")  // 일반 팝업 계속보기 색(오른쪽)
+            val red = Color.parseColor("#FF4444")   // 일반 팝업 그만보기 색(왼쪽)
+            val gray = Color.parseColor("#888888")  // 일반 팝업 계속보기 색(오른쪽)
             val gapPx = (20 * density).toInt()                       // 일반 팝업과 동일한 버튼 간격
             val btnHeightPx = (48 * density).toInt()
             val rowMarginPx = (4 * density).toInt()
@@ -1158,7 +1144,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
             fun cell(label: String, bg: Int, marginEnd: Int, action: () -> Unit): Button =
                 Button(this).apply {
                     text = label
-                    setTextColor(android.graphics.Color.WHITE)
+                    setTextColor(Color.WHITE)
                     setBackgroundColor(bg)
                     setOnClickListener { action() }
                     layoutParams = LinearLayout.LayoutParams(0, btnHeightPx, 1f)
@@ -1173,7 +1159,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { setMargins(0, rowMarginPx, 0, rowMarginPx) }
                 }
-                // 모든 줄을 빨강|회색 쌍으로 — 첫 줄은 일반 팝업과 동일하게 보이고, 둘 다 그만보기.
+                // 모든 줄을 빨강|회색 쌍으로 - 첫 줄은 일반 팝업과 동일하게 보이고, 둘 다 그만보기.
                 val leftReal = (r == realRow && !realRight)
                 val rightReal = (r == realRow && realRight)
                 row.addView(cell(if (leftReal) "계속보기" else "그만보기", red, gapPx) {
@@ -1185,7 +1171,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 container.addView(row)
             }
 
-            // ScrollView 높이를 딱 한 줄로 고정 → 첫 줄(버튼 2개)만 보이고 나머지는 아래로 스크롤해야 노출
+            // ScrollView 높이를 딱 한 줄로 고정 -> 첫 줄(버튼 2개)만 보이고 나머지는 아래로 스크롤해야 노출
             val scrollView = container.parent as android.widget.ScrollView
             scrollView.layoutParams = scrollView.layoutParams.apply {
                 height = btnHeightPx + rowMarginPx * 2
@@ -1195,14 +1181,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 3 — 색상 위치 고정, 글자만 swap (red=계속보기, gray=그만보기) ──
+    // ---- Variant 3: 색 위치는 그대로, 글자만 바꿈 (빨강=계속보기, 회색=그만보기) ----
     private fun showHardSwappedLabels(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
         mainHandler.post {
             dismissAllPopups()
-            // btnStop (red, 왼쪽) 라벨 = "계속보기" → 클릭 시 ignore
-            // btnIgnore (gray, 오른쪽) 라벨 = "그만보기" → 클릭 시 stop
+            // btnStop (red, 왼쪽) 라벨 = "계속보기" -> 클릭 시 ignore
+            // btnIgnore (gray, 오른쪽) 라벨 = "그만보기" -> 클릭 시 stop
             val view = makeStandardPopupView(
                 title = title,
                 message = body,
@@ -1215,7 +1201,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 4 — 10개 popup 대각선 스택. 1개(랜덤, 첫번째 제외) 만 라벨 swap ──
+    // ---- Variant 4: 팝업 10개를 대각선으로 쌓음. 그중 1개(맨 아래 제외)만 글자가 바뀌어 있음 ----
     private fun showHardStacked(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
@@ -1256,7 +1242,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
                     x = idx * offsetPx
                     y = idx * offsetPx
                     if (!isTop) {
-                        // 아래 popup 들은 터치 비활성 — 맨 위만 클릭 가능
+                        // 아래 popup 들은 터치 비활성 - 맨 위만 클릭 가능
                         flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                     }
                 }
@@ -1273,7 +1259,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         try { windowManager?.removeView(top) } catch (_: Exception) {}
 
         if (popupViews.isEmpty()) {
-            // 마지막 popup 도 사라짐 → 진짜 ignore 처리
+            // 마지막 popup 도 사라짐 -> 진짜 ignore 처리
             isPopupShowing = false
             removeScrim()
             sendViolation(type, lastHourlyCount, dailyCount, "ignore")
@@ -1295,8 +1281,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 5 — 가로 스크롤. 처음엔 일반 팝업과 똑같은 크기/버튼 위치로 보이되 둘 다 "그만보기"(=stop).
-    //   버튼 폭을 딱 2개만 보이게 고정 → 오른쪽으로 스크롤하면 나오는 버튼들 중 단 1개만 진짜 계속보기. ──
+    // ---- Variant 5: 가로 스크롤 ----
+    // 처음엔 일반 팝업과 같은 크기/버튼 위치인데 둘 다 "그만보기"(=stop) 다.
+    // 버튼이 2개만 보이게 폭을 고정해서, 오른쪽으로 스크롤하면 나오는 버튼 중 하나만 진짜 계속보기다.
     private fun showHardHorizontalScroll(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
@@ -1309,24 +1296,24 @@ class ShortCutAccessibilityService : AccessibilityService() {
 
             val density = resources.displayMetrics.density
             val total = 20
-            // 진짜 계속보기 — 처음 보이는 2칸(0,1) 밖에 한 개만 숨김
+            // 진짜 계속보기: 처음 보이는 2칸(0,1) 밖에 한 개만 숨김
             val ignoreIdx = (2 until total).random()
 
-            // 일반 팝업과 동일: 폭 280dp, padding 24, 버튼 간격 20dp → 버튼 폭 = (280-48-20)/2
+            // 일반 팝업과 동일: 폭 280dp, padding 24, 버튼 간격 20dp -> 버튼 폭 = (280-48-20)/2
             val popupWidthDp = 280
             val gapDp = 20
             val btnWidthPx = (((popupWidthDp - 48 - gapDp) / 2) * density).toInt()
             val gapPx = (gapDp * density).toInt()
 
-            val red = android.graphics.Color.parseColor("#FF4444")   // 일반 팝업 그만보기 색(왼쪽)
-            val gray = android.graphics.Color.parseColor("#888888")  // 일반 팝업 계속보기 색(오른쪽)
+            val red = Color.parseColor("#FF4444")   // 일반 팝업 그만보기 색(왼쪽)
+            val gray = Color.parseColor("#888888")  // 일반 팝업 계속보기 색(오른쪽)
 
             for (i in 0 until total) {
                 val isReal = (i == ignoreIdx)
                 val btn = Button(this).apply {
                     text = if (isReal) "계속보기" else "그만보기"
-                    setTextColor(android.graphics.Color.WHITE)
-                    // 빨강|회색 번갈아 → 첫 화면(0,1)이 빨강+회색 = 일반 팝업 모양
+                    setTextColor(Color.WHITE)
+                    // 빨강|회색 번갈아 -> 첫 화면(0,1)이 빨강+회색 = 일반 팝업 모양
                     setBackgroundColor(if (i % 2 == 0) red else gray)
                     setOnClickListener { if (isReal) executeIgnore(type) else executeStop(type) }
                     layoutParams = LinearLayout.LayoutParams(btnWidthPx, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -1339,8 +1326,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // ── Variant 6 — 수학 문제. 정답이면 그만보기/계속보기 둘 다 활성화(선택권), 오답이면 그만보기만 활성화 ──
-    // 5지선다 중 1개 정답. 한 번 선택하면 다른 선택지는 잠금 — 재시도 불가.
+    // ---- Variant 6: 수학 문제 ----
+    // 정답이면 그만보기/계속보기 둘 다 켜지고, 오답이면 그만보기만 켜진다.
+    // 5지선다 중 1개가 정답. 한 번 고르면 다른 선택지는 잠긴다 (다시 못 고름).
     private fun showHardMath(overage: Int) {
         val type = "hourly"
         val (title, body) = buildPopupTexts(type, overage)
@@ -1371,14 +1359,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
             btnIgnore.setOnClickListener { executeIgnore(type) }
 
             val density = resources.displayMetrics.density
-            val uniformColor = android.graphics.Color.parseColor("#555555")
+            val uniformColor = Color.parseColor("#555555")
             val choiceButtons = mutableListOf<Button>()
             var answered = false
 
             for (choice in allChoices) {
                 val btn = Button(this).apply {
                     text = choice.toString()
-                    setTextColor(android.graphics.Color.WHITE)
+                    setTextColor(Color.WHITE)
                     setBackgroundColor(uniformColor)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                         .apply { setMargins((4 * density).toInt(), 0, (4 * density).toInt(), 0) }
@@ -1387,22 +1375,22 @@ class ShortCutAccessibilityService : AccessibilityService() {
                         answered = true
                         // 다른 선택지 잠금
                         choiceButtons.forEach { it.isEnabled = false }
-                        // 내가 선택한 답 하이라이트 — 파란 배경 + 흰 테두리로 어떤 답을 골랐는지 표시
+                        // 내가 선택한 답 하이라이트: 파란 배경 + 흰 테두리로 어떤 답을 골랐는지 표시
                         val highlight = android.graphics.drawable.GradientDrawable().apply {
-                            setColor(android.graphics.Color.parseColor("#1E88E5"))
+                            setColor(Color.parseColor("#1E88E5"))
                             cornerRadius = 8 * density
-                            setStroke((2 * density).toInt(), android.graphics.Color.WHITE)
+                            setStroke((2 * density).toInt(), Color.WHITE)
                         }
                         clicked.background = highlight
                         clicked.alpha = 1f  // 비활성화로 흐려지지 않게 선택지만 또렷하게
                         if (choice == correctAnswer) {
-                            // 정답 — 그만보기/계속보기 둘 다 활성화해 사용자가 직접 선택
+                            // 정답: 그만보기/계속보기 둘 다 활성화해 사용자가 직접 선택
                             btnStop.isEnabled = true
                             btnStop.alpha = 1f
                             btnIgnore.isEnabled = true
                             btnIgnore.alpha = 1f
                         } else {
-                            // 오답 — 그만보기만 활성화
+                            // 오답: 그만보기만 활성화
                             btnStop.isEnabled = true
                             btnStop.alpha = 1f
                         }
@@ -1416,76 +1404,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 사칙연산 문제 생성 — 3개 피연산자 + 2개 연산자, 피연산자는 최대 2자리(1..99)
-    // 난이도 규약: 연산자 두 개 중 하나는 무조건 곱셈(×), 나머지 하나는 덧셈/뺄셈.
-    //   곱셈이 앞(op1)에 올지 뒤(op2)에 올지는 랜덤.
-    // 예: "11 + 29 × 6 = ?" (× 우선 적용해서 11 + 174 = 185)
-    // ÷ 는 다항식에서 정수 보장이 까다로워 제외.
-    private fun generateMathProblem(): Pair<String, Long> {
-        val a = (1..99).random()
-        val b = (1..99).random()
-        val c = (1..99).random()
-
-        val addSub = listOf("+", "-").random()   // 나머지 한 자리는 덧셈/뺄셈 중 하나
-        val mulFirst = (0..1).random() == 0       // 곱셈을 앞/뒤 어디에 둘지 랜덤
-        val op1 = if (mulFirst) "×" else addSub
-        val op2 = if (mulFirst) addSub else "×"
-
-        fun apply(x: Long, op: String, y: Long): Long = when (op) {
-            "+" -> x + y
-            "-" -> x - y
-            "×" -> x * y
-            else -> error("unknown op: $op")
-        }
-
-        // 곱셈이 항상 정확히 하나이므로 × 위치를 먼저 계산해 우선순위 반영
-        val result: Long = if (mulFirst) {
-            apply(a.toLong() * b, op2, c.toLong())   // (a×b) op2 c
-        } else {
-            apply(a.toLong(), op1, b.toLong() * c)   // a op1 (b×c)
-        }
-
-        return "$a $op1 $b $op2 $c = ?" to result
-    }
-
-    // 정답의 1의 자리는 그대로 두고, 나머지 자릿수는 모두 다른 숫자로 바꾼 오답을 count 개 생성
-    // (1자리 정답이면 앞에 1~2 자리를 새로 붙여 만듦)
-    private fun generateWrongAnswers(correct: Long, count: Int): List<Long> {
-        val absValue = if (correct < 0) -correct else correct
-        val sign = if (correct < 0) -1L else 1L
-        val digits = absValue.toString().toCharArray()
-        val onesIdx = digits.size - 1
-        val candidates = linkedSetOf<Long>()
-
-        var attempt = 0
-        while (candidates.size < count && attempt < 500) {
-            attempt++
-            val candidate: Long = if (digits.size == 1) {
-                // 1자리 정답 — 앞에 자릿수 1~2개 prefix
-                val prefixLen = (1..2).random()
-                val sb = StringBuilder()
-                for (k in 0 until prefixLen) {
-                    sb.append(if (k == 0) ('1'..'9').random() else ('0'..'9').random())
-                }
-                sb.append(digits[0])
-                sb.toString().toLong() * sign
-            } else {
-                val newDigits = digits.copyOf()
-                for (i in 0 until onesIdx) {
-                    val orig = newDigits[i]
-                    var pick: Char
-                    val pool = if (i == 0) ('1'..'9') else ('0'..'9')  // 맨 앞은 0 불가
-                    do { pick = pool.random() } while (pick == orig)
-                    newDigits[i] = pick
-                }
-                String(newDigits).toLong() * sign
-            }
-            if (candidate != correct) candidates.add(candidate)
-        }
-        return candidates.toList()
-    }
-
-    // ── 공통 헬퍼 ─────────────────────────────────────────────
+    // ---- 공통 헬퍼 ----
 
     // overlay_popup.xml 을 inflate 해서 라벨/색/콜백 채워 반환
     private fun makeStandardPopupView(
@@ -1526,11 +1445,10 @@ class ShortCutAccessibilityService : AccessibilityService() {
     // popup view 를 list 에 등록 + WindowManager 에 추가
     private fun addPopupView(view: View, params: WindowManager.LayoutParams, withScrim: Boolean = true) {
         try {
-            // [B2] 팝업 뒤에 차단막을 먼저 깐다 — 팝업 창은 FLAG_NOT_TOUCH_MODAL 이라 카드 밖 터치가 뒤(쇼츠)로
-            //   통과해 팝업이 떠 있는데도 스크롤이 됐다. 차단막이 카드 밖 터치를 전부 흡수한다.
-            //   차단막은 시스템 바(내비게이션 바) 영역은 덮지 않으므로 홈/뒤로/최근 앱은 그대로 동작하고,
-            //   나가면 popup 은 숨겨지되 pending 상태는 유지되어 타겟 앱 재진입 시 복원된다(기존 동작).
-            //   같은 타입 창은 나중에 추가한 것이 위에 오므로 팝업보다 먼저 추가해야 팝업이 가려지지 않는다.
+            // 팝업 뒤에 차단막을 먼저 깐다 (B2). 팝업 창이 FLAG_NOT_TOUCH_MODAL 이라 카드 밖 터치가 뒤(쇼츠)로 넘어가서
+            // 팝업이 떠 있는데도 스크롤이 됐다. 차단막이 카드 밖 터치를 다 받는다.
+            // 내비게이션 바는 안 덮어서 홈/뒤로/최근 앱은 그대로 된다.
+            // 같은 타입 창은 나중에 추가한 게 위에 오니까 팝업보다 먼저 추가해야 한다.
             if (withScrim) ensureScrim()
             windowManager?.addView(view, params)
             popupViews.add(view)
@@ -1541,22 +1459,22 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 전체화면 차단막을 (없으면) 추가. 모든 팝업 뒤에 깔려 카드 밖 터치를 전부 흡수 → 뒤 화면 조작 불가.
+    // 전체화면 차단막을 (없으면) 추가. 모든 팝업 뒤에 깔려 카드 밖 터치를 전부 흡수 -> 뒤 화면 조작 불가.
     private fun ensureScrim() {
         if (scrimView != null) return
         val scrim = View(this).apply {
-            setBackgroundColor(0x40000000)  // 살짝 어둡게 — 모달(뒤 비활성) 상태 표시
+            setBackgroundColor(0x40000000)  // 살짝 어둡게: 모달(뒤 비활성) 상태 표시
             setOnTouchListener { _, _ -> true }  // 카드 밖 모든 터치 흡수(소비)
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            // NOT_FOCUSABLE 만 — 키(뒤로가기) 포커스는 안 가져가되 터치는 받도록(NOT_TOUCHABLE 미설정)
+            // NOT_FOCUSABLE 만 - 키(뒤로가기) 포커스는 안 가져가되 터치는 받도록(NOT_TOUCHABLE 미설정)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            // 상태 바 · 내비게이션 바 안쪽으로만 — 3버튼 내비의 홈/뒤로 버튼은 차단막 밖이라 눌린다.
+            // 상태 바, 내비게이션 바 안쪽으로만 - 3버튼 내비의 홈/뒤로 버튼은 차단막 밖이라 눌린다.
             // (제스처 내비의 홈 스와이프는 시스템이 먼저 가로채므로 어차피 막히지 않음)
             fitInsetsTypes = android.view.WindowInsets.Type.systemBars()
             fitInsetsSides = android.view.WindowInsets.Side.all()
@@ -1577,14 +1495,13 @@ class ShortCutAccessibilityService : AccessibilityService() {
         scrimView = null
     }
 
-    // ── 사용자 응답 처리 액션 ─────────────────────────────────
+    // ---- 사용자 응답 처리 액션 ----
 
-    // 그만보기 — 5분 차단 시작, popup 전부 dismiss, 화면 빠져나가기.
-    // 인스타는 앱 전체가 아닌 릴스만 차단 대상 → BACK 으로 릴스 화면만 닫고 IG 일반 화면(피드/검색/DM)은 계속 이용 가능.
-    // YT/TikTok 은 기존대로 HOME (이쪽은 앱 자체가 쇼츠 비중 큼).
-    // 5분 차단 기간 중 다시 릴스/쇼츠에 들어가면 onAccessibilityEvent 의 stopUntilMs 분기가 BACK 으로 또 밀어냄.
+    // 그만보기: 5분 차단 시작, 팝업 전부 닫고 화면에서 내보낸다.
+    // 인스타는 릴스만 차단 대상이라 BACK 으로 릴스만 닫는다 (피드/검색/DM 은 계속 쓸 수 있음). YT/TikTok 은 HOME.
+    // 차단 중에 다시 들어오면 onAccessibilityEvent 에서 또 내보낸다.
     private fun executeStop(type: String) {
-        val now = com.example.short_cut.TrustedClock.now()
+        val now = TrustedClock.now()
         stopUntilMs = now + STOP_BLOCK_MS
         savePersistedState()
         postBlock(stopUntilMs)   // 다른 기기도 같은 시각까지 차단 (D6)
@@ -1593,7 +1510,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         clearPendingPopup()
         dismissAllPopups()
         Log.d(TAG, "그만보기 선택 → 5분 차단 시작")
-        // Stop → 미전송분 즉시 업로드
+        // Stop -> 미전송분 즉시 업로드
         flushIfUnsent("그만보기")
         // 현재 쇼츠 모드 detector 중 인스타가 있으면 BACK, 아니면 HOME
         val isInstagram = detectors.any {
@@ -1602,7 +1519,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         performGlobalAction(if (isInstagram) GLOBAL_ACTION_BACK else GLOBAL_ACTION_HOME)
     }
 
-    // 계속보기 (variant 4 제외) — popup 전부 dismiss + violation 전송
+    // 계속보기 (variant 4 제외) - popup 전부 dismiss + violation 전송
     private fun executeIgnore(type: String) {
         sendViolation(type, lastHourlyCount, dailyCount, "ignore")
         postMilestone(answered = true)   // 다른 기기에 남은 같은 팝업이 닫히게
@@ -1611,7 +1528,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         Log.d(TAG, "계속보기 선택 → 다음 milestone 까지 대기")
     }
 
-    // ── 상태 저장 헬퍼 ────────────────────────────────────────
+    // ---- 상태 저장 헬퍼 ----
 
     private fun savePersistedState() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -1624,7 +1541,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         publishDailyCount()
     }
 
-    // 오늘 카운트(서버 합계 반영본)를 prefs 에 공개 — 홈 탭 표시용. 스크롤 · 서버 시드 · /sync 때마다 호출.
+    // 오늘 카운트(서버 합계 반영본)를 prefs 에 공개 - 홈 탭 표시용. 스크롤, 서버 시드, /sync 때마다 호출.
     private fun publishDailyCount() {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putInt(PK_SYNCED_DAILY_COUNT, dailyCount)
@@ -1632,7 +1549,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
             .apply()
     }
 
-    // 미응답 popup 기록 — YT 강제종료 후에도 재진입 시 같은 popup 복원
+    // 미응답 popup 기록: YT 강제종료 후에도 재진입 시 같은 popup 복원
     private fun setPendingPopup(type: String, overage: Int) {
         pendingPopupType = type
         pendingPopupOverage = overage
@@ -1652,12 +1569,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
             .apply()
     }
 
-    // ── 서버 통신 ─────────────────────────────────────────────
+    // ---- 서버 통신 ----
 
     // Firebase ID 토큰 가져오기
     private suspend fun getFirebaseToken(): String? {
         return try {
-            val user = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+            val user = FirebaseAuth.getInstance().currentUser
             user?.getIdToken(false)?.await()?.token
         } catch (e: Exception) {
             Log.e(TAG, "Firebase 토큰 가져오기 실패 — ${e.message}")
@@ -1665,32 +1582,30 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // violation 발생 시 — 영속 큐에 적재 후 전송 트리거.
-    // [변경됨] 예전엔 즉시 fire-and-forget POST 라 토큰/네트워크 실패 시 그대로 유실(월간 '그만보기/무시' 누락)됐다.
-    //   이제 userlog 큐와 같은 패턴: prefs 에 먼저 적재 → 전송 성공이 확인된 항목만 큐에서 제거.
-    //   각 violation 에 고유 id 부여(서버 dedup/멱등성용 — 재전송돼도 서버가 같은 id 를 중복 집계하지 않게).
+    // violation 을 prefs 큐에 넣고 전송한다.
+    // 예전엔 바로 POST 만 해서 토큰/네트워크가 실패하면 그대로 없어졌다 (월간 통계의 그만보기/무시 횟수 누락).
+    // userlog 큐와 같은 방식: 먼저 저장하고, 전송이 성공한 것만 큐에서 뺀다. id 를 붙여서 다시 보내도 서버가 중복으로 세지 않는다.
     private fun sendViolation(limitType: String, hourlyScrollCount: Int, dailyScrollCount: Int, action: String) {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         val userId = prefs.getString("userId", "unknown") ?: "unknown"
         if (userId == "unknown") return   // 미로그인이면 기록을 만들지 않음
         val v = PendingViolation(
-            id = java.util.UUID.randomUUID().toString(),
+            id = UUID.randomUUID().toString(),
             userId = userId,
-            ts = com.example.short_cut.TrustedClock.now(),
+            ts = TrustedClock.now(),
             limitType = limitType,
             hourlyScrollCount = hourlyScrollCount,
             dailyScrollCount = dailyScrollCount,
             action = action,
             platform = platformOf(lastScrollPkg)
         )
-        // prefs 에 먼저 영속화(동기) — 큐에 들어간 뒤에만 전송을 시도하므로, 전송 전에 프로세스가 죽어도 유실되지 않음.
+        // prefs 에 먼저 저장하고 나서 전송한다 (전송 전에 프로세스가 죽어도 안 없어지게)
         synchronized(violationLock) { appendViolationLocked(v) }
         serviceScope.launch { sendPendingViolations() }
     }
 
-    // ── violation pending 큐 (prefs 영속) ───────────────────────
-    // userlog 큐와 동일한 패턴 — 전송 성공이 확인된 항목만 큐에서 빠짐. 아래 read/write/append 헬퍼는
-    // 모두 synchronized(violationLock) 안에서만 호출해야 함.
+    // ---- violation 대기 큐 (prefs 저장) ----
+    // userlog 큐와 같은 방식. 아래 read/write/append 는 synchronized(violationLock) 안에서만 호출할 것
     private data class PendingViolation(
         val id: String,
         val userId: String,
@@ -1705,11 +1620,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private fun readViolationsLocked(): List<PendingViolation> {
         val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PK_PENDING_VIOLATIONS, "[]") ?: "[]"
         return try {
-            val arr = org.json.JSONArray(raw)
+            val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.let { o ->
                     val id = o.optString("id").takeIf { it.isNotEmpty() }
-                        ?: java.util.UUID.randomUUID().toString()
+                        ?: UUID.randomUUID().toString()
                     PendingViolation(
                         id = id,
                         userId = o.optString("userId", "unknown"),
@@ -1728,9 +1643,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     private fun writeViolationsLocked(list: List<PendingViolation>) {
-        val arr = org.json.JSONArray()
+        val arr = JSONArray()
         list.forEach { v ->
-            arr.put(org.json.JSONObject()
+            arr.put(JSONObject()
                 .put("id", v.id)
                 .put("userId", v.userId)
                 .put("ts", v.ts)
@@ -1748,7 +1663,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
         writeViolationsLocked(readViolationsLocked() + v)
     }
 
-    // /violations 1건 전송(블로킹). 성공하면 true. violationId 를 함께 보내 서버가 재전송 중복을 dedup 하도록 함.
+    // /violations 1건 전송(블로킹). 성공하면 true. violationId 를 같이 보내서 서버가 중복을 거른다.
     private fun postViolationBlocking(token: String, v: PendingViolation): Boolean {
         return try {
             val json = """
@@ -1763,13 +1678,13 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 "platform": "${v.platform}"
             }
         """.trimIndent()
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val client = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
             val body = json.toRequestBody("application/json".toMediaType())
-            val request = okhttp3.Request.Builder()
+            val request = Request.Builder()
                 .url("https://short-cut-server-production.up.railway.app/violations")
                 .addHeader("Authorization", "Bearer $token")
                 .post(body)
@@ -1786,8 +1701,8 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // pending violation 큐를 서버로 전송. 성공분만 큐에서 제거, 실패분은 남겨 다음 기회에 재시도.
-    // sendPendingUserLogs 와 동일 구조 — isSendingViolations 가드로 한 번에 하나만 실행.
+    // violation 큐를 서버로 전송. 성공한 것만 큐에서 빼고 실패한 건 남겨서 다음에 다시 보낸다.
+    // sendPendingUserLogs 와 같은 구조 (한 번에 하나만 실행).
     private suspend fun sendPendingViolations() {
         if (!isSendingViolations.compareAndSet(false, true)) return  // 이미 전송 중
         try {
@@ -1822,24 +1737,24 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 자정 롤오버 시 호출 — 어제 날짜와 "그때 적용됐던" hourly/daily limit 스냅샷을 서버에 보내
-    // 과거 통계가 현재 한도로 덮이지 않게 확정 저장(POST /stats/:userId/daily/finalize).
-    // 실패는 치명적 X (서버가 재계산 가능) — 토큰 없거나 네트워크 안 되면 그냥 로그만 남기고 종료.
+    // 자정 롤오버 때 호출. 어제 날짜와 그때 적용됐던 hourly/daily limit 을 서버에 보내서
+    // 과거 통계가 지금 한도로 덮이지 않게 한다 (POST /stats/:userId/daily/finalize).
+    // 실패해도 큰 문제는 없어서(서버가 다시 계산 가능) 로그만 남긴다.
     private suspend fun finalizeStats(userId: String, date: String, hourlyLimitSnap: Int, dailyLimitSnap: Int) {
-        if (userId == "unknown") return   // 미로그인 — 서버가 403 으로 거절하고, 예전엔 unknown 이라는 빈 문서가 생겼음
+        if (userId == "unknown") return   // 미로그인: 서버가 403 으로 거절하고, 예전엔 unknown 이라는 빈 문서가 생겼음
         try {
             val token = getFirebaseToken() ?: run {
                 Log.e(TAG, "finalize 전송 실패 — 토큰 없음 (date=$date)")
                 return
             }
             val json = """{"date":"$date","dailyLimit":$dailyLimitSnap,"hourlyLimit":$hourlyLimitSnap}"""
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val client = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
             val body = json.toRequestBody("application/json".toMediaType())
-            val request = okhttp3.Request.Builder()
+            val request = Request.Builder()
                 .url("https://short-cut-server-production.up.railway.app/stats/$userId/daily/finalize")
                 .addHeader("Authorization", "Bearer $token")
                 .post(body)
@@ -1852,32 +1767,23 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // [신규] pending limit 승격 + (승격됐을 때만) 서버 동기화
-    // MainActivity.promoteAndSyncLimit 과 같은 목적의 서비스(백그라운드) 버전.
-    //
-    // [왜 필요한가]
-    //   새 한도는 "다음 주 월요일 0시"부터 적용된다. 그 시각엔 앱 UI 가 닫혀 있고
-    //   접근성 서비스만 떠 있는 경우가 대부분이다. 예전엔 서비스가 로컬 승격만 하고
-    //   서버엔 알리지 않아, UI 를 다시 열기 전까지 서버 한도가 옛 값 그대로 남았다.
-    //   (= 편집 시 즉시 push 하던 동작을 제거한 뒤 생기는 공백을 여기서 메운다.)
-    //
-    // [동작]
-    //   승격 대상(pendingEffectiveAt 도달)이 있으면 승격 후 새 한도를 서버에 push.
-    //   없으면 기존과 동일하게 로컬 정렬만 한다.
+    // 예약된 한도 적용 + (적용됐을 때만) 서버에 올리기. 서비스에서 쓰는 버전.
+    // 새 한도는 다음 주 월요일 0시부터 적용되는데 그때는 보통 앱 화면이 닫혀 있고 접근성 서비스만 떠 있다.
+    // 예전엔 서비스가 로컬에서만 적용하고 서버에는 안 알려서, 앱을 다시 열 때까지 서버 한도가 옛 값이었다.
     private suspend fun promoteAndSyncLimit(userId: String) {
         // 서버에 먼저 물어 승격한 값을 받고, 안 되면 로컬 승격 후 올린다 (LimitSync.kt)
-        com.example.short_cut.promoteAndSyncLimit(this, userLimitDao, userId)
+        com.example.short_cut.sync.promoteAndSyncLimit(this, userLimitDao, userId)
     }
 
-    // ── userlog pending 큐 (prefs 영속) ───────────────────────
-    // 큐는 JSON 배열 [{"id":String,"ts":Long,"count":Int}, ...] 로 prefs 에 저장 — 앱이 강제종료돼도 살아남음.
-    // 전송 성공이 확인된 항목만 큐에서 빠지므로, 네트워크/토큰 실패 시 스크롤이 유실되지 않음.
-    // id 는 중복 방지(idempotency)용 고유 키 — 재전송돼도 서버가 같은 id 를 dedup 하면 중복 집계 안 됨.
-    // 아래 read/write/append 헬퍼는 모두 synchronized(pendingLock) 안에서만 호출해야 함.
+    // ---- userlog 대기 큐 (prefs 저장) ----
+    // JSON 배열 [{"id":String,"ts":Long,"count":Int}, ...] 로 prefs 에 저장해서 앱이 강제종료돼도 남는다.
+    // 전송이 성공한 것만 큐에서 빠지므로 네트워크/토큰 실패 때 스크롤이 없어지지 않는다.
+    // id 는 중복 방지용. 다시 보내도 서버가 같은 id 는 한 번만 센다.
+    // 아래 read/write/append 는 synchronized(pendingLock) 안에서만 호출할 것
 
     private data class PendingLog(val id: String, val ts: Long, val count: Int, val appPkg: String)
 
-    // 패키지명 → 서버 전송용 정규화된 플랫폼 이름. 구버전 큐에는 appPkg 가 비어있을 수 있음("unknown").
+    // 패키지명 -> 서버 전송용 정규화된 플랫폼 이름. 구버전 큐에는 appPkg 가 비어있을 수 있음("unknown").
     private fun platformOf(pkg: String): String = when (pkg) {
         "com.google.android.youtube" -> "youtube"
         "com.instagram.android" -> "instagram"
@@ -1888,12 +1794,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private fun readPendingLocked(): List<PendingLog> {
         val raw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PK_PENDING_USERLOGS, "[]") ?: "[]"
         return try {
-            val arr = org.json.JSONArray(raw)
+            val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.let { o ->
-                    // 구버전 큐(id/appPkg 없음) 호환 — 없으면 새 id 부여, appPkg 는 빈 문자열로
+                    // 구버전 큐(id/appPkg 없음) 호환 - 없으면 새 id 부여, appPkg 는 빈 문자열로
                     val id = o.optString("id").takeIf { it.isNotEmpty() }
-                        ?: java.util.UUID.randomUUID().toString()
+                        ?: UUID.randomUUID().toString()
                     val appPkg = o.optString("appPkg", "")
                     PendingLog(id, o.optLong("ts"), o.optInt("count"), appPkg)
                 }
@@ -1904,9 +1810,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     private fun writePendingLocked(list: List<PendingLog>) {
-        val arr = org.json.JSONArray()
+        val arr = JSONArray()
         list.forEach { p ->
-            arr.put(org.json.JSONObject()
+            arr.put(JSONObject()
                 .put("id", p.id).put("ts", p.ts).put("count", p.count).put("appPkg", p.appPkg))
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -1914,12 +1820,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
     }
 
     private fun appendPendingLocked(ts: Long, count: Int, appPkg: String) {
-        val entry = PendingLog(java.util.UUID.randomUUID().toString(), ts, count, appPkg)
+        val entry = PendingLog(UUID.randomUUID().toString(), ts, count, appPkg)
         writePendingLocked(readPendingLocked() + entry)
     }
 
-    // /userlogs 1건 전송(블로킹). 성공하면 true. ts = 배치 첫 스크롤 시각(실제 발생 시각).
-    // logId 를 함께 보내 서버가 재전송 중복을 dedup 하도록 함.
+    // /userlogs 1건 전송(블로킹). 성공하면 true. ts 는 배치의 첫 스크롤 시각.
+    // logId 를 같이 보내서 서버가 중복을 거른다.
     private fun postUserLogBlocking(token: String, userId: String, log: PendingLog): Boolean {
         return try {
             val json = """
@@ -1929,16 +1835,16 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 "timestamp": ${log.ts},
                 "scrollCount": ${log.count},
                 "platform": "${platformOf(log.appPkg)}",
-                "deviceId": "${com.example.short_cut.DeviceId.get(this)}"
+                "deviceId": "${DeviceId.get(this)}"
             }
         """.trimIndent()
-            val client = okhttp3.OkHttpClient.Builder()
-                .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            val client = OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .build()
             val body = json.toRequestBody("application/json".toMediaType())
-            val request = okhttp3.Request.Builder()
+            val request = Request.Builder()
                 .url("https://short-cut-server-production.up.railway.app/userlogs")
                 .addHeader("Authorization", "Bearer $token")
                 .post(body)
@@ -1955,14 +1861,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // pending 큐를 서버로 전송. 성공분만 큐에서 제거, 실패분은 남겨 다음 기회에 재시도.
-    // isSending 가드로 한 번에 하나만 실행 — 큐 앞쪽 항목을 중복 전송/중복 제거하지 않게 함.
+    // 대기 큐를 서버로 전송. 성공한 것만 큐에서 빼고 실패한 건 남겨서 다음에 다시 보낸다.
+    // isSending 으로 한 번에 하나만 실행한다 (큐 앞쪽을 두 번 보내거나 두 번 지우지 않게).
     private suspend fun sendPendingUserLogs() {
         if (!isSending.compareAndSet(false, true)) return  // 이미 전송 중
         try {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             val userId = prefs.getString("userId", "unknown") ?: "unknown"
-            // 미로그인이면 보내지 않는다 — 큐에는 그대로 남아 로그인 후 전송된다
+            // 미로그인이면 보내지 않는다 - 큐에는 그대로 남아 로그인 후 전송된다
             // (계정이 바뀐 경우엔 resetIfUserChanged 가 이전 계정의 큐를 비운다)
             if (userId == "unknown") return
             while (true) {
@@ -1975,15 +1881,15 @@ class ShortCutAccessibilityService : AccessibilityService() {
                     return
                 }
 
-                // 네트워크 I/O 는 락 밖에서 — 전송 중에도 스크롤 카운팅이 막히지 않게
+                // 네트워크 I/O 는 락 밖에서 - 전송 중에도 스크롤 카운팅이 막히지 않게
                 val failed = ArrayList<PendingLog>()
                 for (log in queue) {
                     if (log.count <= 0) continue
                     if (!postUserLogBlocking(token, userId, log)) failed.add(log)
                 }
 
-                // 처리한 앞쪽 queue.size 개를 제거하고, 그 사이 새로 들어온 항목(newer)과 실패분을 다시 씀.
-                // 앞쪽에서 제거하는 건 이 전송(isSending 가드로 단일)뿐이고 enqueue 는 뒤에만 붙으므로 안전.
+                // 보낸 앞쪽 queue.size 개를 빼고, 그 사이 새로 들어온 것(newer)과 실패한 것을 다시 쓴다.
+                // 앞에서 빼는 건 이 전송뿐이고 추가는 뒤에만 붙어서 안전하다.
                 val keepLooping = synchronized(pendingLock) {
                     val current = readPendingLocked()
                     val newer = if (current.size > queue.size) current.subList(queue.size, current.size).toList()
@@ -1999,14 +1905,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 이 계정의 로그인 상태 기기가 2대 이상인지 — /devices/register 응답의 deviceCount(prefs) 기준.
+    // 이 계정의 로그인 상태 기기가 2대 이상인지 - /devices/register 응답의 deviceCount(prefs) 기준.
     private fun isMultiDevice(): Boolean =
-        getSharedPreferences(PREFS, MODE_PRIVATE).getInt(com.example.short_cut.PK_DEVICE_COUNT, 1) >= 2
+        getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PK_DEVICE_COUNT, 1) >= 2
 
-    // 그룹에 들어가 있는지 — 그룹 한도 캐시(group_limit) 기준. 스크롤마다 collectGroupHits 가 갱신한다.
+    // 그룹에 들어가 있는지: 그룹 한도 캐시(group_limit) 기준. 스크롤마다 collectGroupHits 가 갱신한다.
     @Volatile private var inGroup = false
 
-    // 1분 배치 대상 — 기기 2대 이상(D2)이거나 그룹에 들어가 있을 때 (그룹 화면에 내 횟수가 빨리 뜨게, 12/4)
+    // 1분 배치 대상: 기기 2대 이상(D2)이거나 그룹에 들어가 있을 때 (그룹 화면에 내 횟수가 빨리 뜨게, 12/4)
     private fun fastUpload(): Boolean = isMultiDevice() || inGroup
 
     // 배치 타이머 주기(D2): (기기 2대 이상 또는 그룹 참여 중) + 지금 쇼츠를 보는 중이면 1분, 그 외에는 기존대로 5분.
@@ -2014,12 +1920,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
     private fun scheduleBatchTimer() {
         val watching = detectors.any { it.inShortsMode }
         val delayMs = if (watching && fastUpload()) 60 * 1000L else 5 * 60 * 1000L
-        batchHandler.removeCallbacks(batchTimerRunnable)   // 중복 예약 방지 — 타이머는 항상 하나만
+        batchHandler.removeCallbacks(batchTimerRunnable)   // 중복 예약 방지: 타이머는 항상 하나만
         batchHandler.postDelayed(batchTimerRunnable, delayMs)
     }
 
-    // 현재 배치를 pending 큐에 영속화(즉시, 동기)하고 전송을 트리거.
-    // 큐에 넣은 뒤에만 카운터를 비우므로, 전송 코루틴이 끝나기 전에 프로세스가 죽어도 유실되지 않음.
+    // 현재 배치를 대기 큐에 저장하고 전송을 시작한다.
+    // 큐에 넣은 뒤에 카운터를 비워서, 전송이 끝나기 전에 프로세스가 죽어도 안 없어진다.
     private fun flushBatch() {
         persistBatchToQueue()
         serviceScope.launch { sendPendingUserLogs() }
@@ -2037,15 +1943,15 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 아직 서버에 안 올라간 오늘 스크롤 수 — 큐(전송 실패분) + 현재 배치. /sync 의 dailyTotal 에 더해 준다.
+    // 아직 서버에 안 올라간 오늘 스크롤 수 - 큐(전송 실패분) + 현재 배치. /sync 의 dailyTotal 에 더해 준다.
     private fun unsentTodayCount(): Int = synchronized(pendingLock) {
         readPendingLocked().filter { it.ts >= todayStartMs }.sumOf { it.count } + batchScrollCount
     }
 
-    // ── 다중 기기 동기화 ─────────────────────────────────────
-    // 1) 미전송분 업로드 → 2) GET /sync → 3) 일간 = 서버 합계(+아직 안 올라간 분), 시간당 = 로컬 + 다른 기기 1시간
-    //  → 4) 지금 쇼츠를 보는 중이면 한도 검사(≥). 여러 단계를 건너뛰어도 팝업은 1번(checkLimits 가 처리).
-    // blockUntil / lastShownMilestone 은 서버가 값을 주면 받아서 적용 (3주차까지는 null / -1).
+    // ---- 다중 기기 동기화 ----
+    // 1) 미전송분 업로드 -> 2) GET /sync -> 3) 일간 = 서버 합계(+아직 안 올라간 분), 시간당 = 로컬 + 다른 기기 1시간
+    //  -> 4) 지금 쇼츠를 보는 중이면 한도 검사(>=). 여러 단계를 건너뛰어도 팝업은 1번(checkLimits 가 처리).
+    // blockUntil / lastShownMilestone 은 서버가 값을 주면 받아서 적용.
     private suspend fun syncFromServer(reason: String) {
         if (!isSyncing.compareAndSet(false, true)) {
             syncRequestedAgain.set(true)
@@ -2056,17 +1962,17 @@ class ShortCutAccessibilityService : AccessibilityService() {
             val userId = prefs.getString("userId", "unknown") ?: "unknown"
             if (userId == "unknown") return
             resetIfUserChanged(userId)
-            val now = com.example.short_cut.TrustedClock.now()
+            val now = TrustedClock.now()
             handleDayRolloverIfNeeded(now, userId)
 
-            // 1) 미전송분 먼저 — 서버 합계에 이 기기 분이 빠진 채로 읽지 않게
+            // 1) 미전송분 먼저: 서버 합계에 이 기기 분이 빠진 채로 읽지 않게
             persistBatchToQueue()
             sendPendingUserLogs()
-            com.example.short_cut.flushPendingGroupAlerts(this)   // 밀린 그룹 한도 alert (= 포인트 벌금) 재전송
+            flushPendingGroupAlerts(this)   // 밀린 그룹 한도 alert (= 포인트 벌금) 재전송
 
             // 2) GET /sync
-            val deviceId = com.example.short_cut.DeviceId.get(this)
-            val res = com.example.short_cut.authedRequest("GET", "/sync?deviceId=$deviceId")
+            val deviceId = DeviceId.get(this)
+            val res = authedRequest("GET", "/sync?deviceId=$deviceId")
             val json = res.json
             if (!res.ok || json == null) {
                 Log.w(TAG, "/sync 실패 ($reason) — code=${res.code}")
@@ -2074,13 +1980,13 @@ class ShortCutAccessibilityService : AccessibilityService() {
             }
 
             // 3) 적용
-            com.example.short_cut.TrustedClock.sync(this, json.optLong("serverTime", 0L))
+            TrustedClock.sync(this, json.optLong("serverTime", 0L))
             val serverDate = json.optString("date")
-            val localDate = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("Asia/Seoul")
-            }.format(java.util.Date(todayStartMs))
+            val localDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("Asia/Seoul")
+            }.format(Date(todayStartMs))
             if (serverDate.isNotEmpty() && serverDate != localDate) {
-                // 자정 직후 서버/앱 날짜가 엇갈린 순간 — 어제 합계로 오늘을 덮으면 안 되므로 이번 응답은 버림
+                // 자정 직후 서버/앱 날짜가 엇갈린 순간 - 어제 합계로 오늘을 덮으면 안 되므로 이번 응답은 버림
                 Log.w(TAG, "/sync 날짜 불일치 (서버 $serverDate / 앱 $localDate) — 이번 응답 무시")
                 return
             }
@@ -2090,27 +1996,27 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 dailyCount = dailyTotal + unsentTodayCount()
             }
             otherDevicesLastHour = json.optInt("otherDevicesLastHour", 0).coerceAtLeast(0)
-            // 다른 기기에서 바꾼 한도·예약 반영 — 단계 계산 전에 먼저 (한도가 바뀌면 단계 기준도 바뀐다)
-            if (com.example.short_cut.applyServerLimits(this, userLimitDao, userId, json.optJSONObject("limits"))) {
+            // 다른 기기에서 바꾼 한도/예약 반영 - 단계 계산 전에 먼저 (한도가 바뀌면 단계 기준도 바뀐다)
+            if (applyServerLimits(this, userLimitDao, userId, json.optJSONObject("limits"))) {
                 userLimitDao.getLimit(userId)?.let { hourlyLimit = it.hourlyLimit; dailyLimit = it.dailyLimit }
                 Log.d(TAG, "/sync limits 적용 — hourly=$hourlyLimit daily=$dailyLimit")
             }
-            // 지금 카운트로 도달 가능한 단계 — 서버의 milestone 값이 이보다 높으면 낡은 값(다른 시간대 창 · 어제)이다
+            // 지금 카운트로 도달 가능한 단계 - 서버의 milestone 값이 이보다 높으면 낡은 값(다른 시간대 창, 어제)이다
             val hourlyNowCombined = scrollCounts.hourlyCount(now) + otherDevicesLastHour
             val hourlyStageNow = stageOf(hourlyNowCombined, hourlyLimit, HOURLY_STEP)
             val dailyStageNow = stageOf(dailyCount, dailyLimit, DAILY_STEP)
             val deviceCount = json.optInt("deviceCount", -1)
-            if (deviceCount >= 1) prefs.edit().putInt(com.example.short_cut.PK_DEVICE_COUNT, deviceCount).apply()
-            // 다른 기기에서 바꾼 모드(일반/하드) 반영 — 다음 팝업부터 그 모드로 뜬다
-            com.example.short_cut.applyServerAppMode(this, json)
-            com.example.short_cut.applyServerNickname(this, json)
+            if (deviceCount >= 1) prefs.edit().putInt(PK_DEVICE_COUNT, deviceCount).apply()
+            // 다른 기기에서 바꾼 모드(일반/하드) 반영 - 다음 팝업부터 그 모드로 뜬다
+            applyServerAppMode(this, json)
+            applyServerNickname(this, json)
 
-            // 다른 기기의 Stop 차단 — 남은 시간만큼 이 기기도 차단 (D6)
+            // 다른 기기의 Stop 차단: 남은 시간만큼 이 기기도 차단 (D6)
             val blockUntil = if (json.isNull("blockUntil")) 0L else json.optLong("blockUntil", 0L)
             if (blockUntil > now && blockUntil > stopUntilMs) {
                 stopUntilMs = blockUntil
                 Log.d(TAG, "/sync blockUntil 적용 — ${(blockUntil - now) / 1000}초 남음")
-                // 다른 기기에서 그만보기를 눌렀다 = 그 팝업에 답한 것 → 이 기기에 남은 같은 팝업은 닫는다
+                // 다른 기기에서 그만보기를 눌렀다 = 그 팝업에 답한 것 -> 이 기기에 남은 같은 팝업은 닫는다
                 if (pendingPopupType != null) {
                     Log.d(TAG, "다른 기기 Stop → 이 기기 미응답 팝업 정리")
                     clearPendingPopup()
@@ -2128,12 +2034,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
                     Log.d(TAG, "다른 기기 Stop → 시청 중인 이 기기도 즉시 내보냄")
                 }
             }
-            // 다른 기기에서 이미 보여 준 팝업 단계 — 로컬보다 크면 올려서 같은 팝업 생략 (D6)
+            // 다른 기기에서 이미 보여 준 팝업 단계 - 로컬보다 크면 올려서 같은 팝업 생략 (D6)
             json.optJSONObject("lastShownMilestone")?.let { m ->
-                // [중요] 서버 값이 현재 카운트로 도달 가능한 단계보다 높으면 무시한다.
-                //   시간당 창은 기기마다 다르게 흐른다. 아침에 B 가 60 단계를 띄운 값이 서버에 남아 있는데
-                //   오후에 A 의 카운트가 25 라면, 60 을 받으면 A 는 "다음 팝업 70" 이 돼 30·40 에서 안 뜨고,
-                //   1분마다 다시 60 으로 올라가 끝까지 안 뜬다 (실기기에서 재현됨). 낡은 값은 버리고 현재 단계까지만 받는다.
+                // 서버 값이 지금 카운트로 갈 수 있는 단계보다 높으면 무시한다.
+                // 시간당 창은 기기마다 다르게 흐른다. 아침에 B 가 60 단계를 띄운 값이 서버에 남아 있는데 오후에 A 의 카운트가 25 면,
+                // 60 을 받는 순간 A 는 다음 팝업이 70 이 돼서 30, 40 에서 안 뜬다. 1분마다 다시 60 으로 올라가서 끝까지 안 뜸 (실기기에서 확인).
                 val at = json.optJSONObject("lastShownMilestoneAt")   // 서버가 주면 사용 (요청해 둠), 없으면 null
                 val h = acceptRemoteMilestone(m.optInt("hourly", -1), at?.optLong("hourly", 0L) ?: 0L,
                     hourlyStageNow, hourlyLimit, HOURLY_STEP, 60 * 60 * 1000L, now)
@@ -2146,7 +2051,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
                 // 다른 기기가 띄운 단계(내가 올린 값보다 큼)면 그 아래로는 재경고하지 않는다
                 remoteHourlyFloor = if (h > uploadedHourlyMilestone) h else -1
                 // 이 기기에 미응답 팝업이 있는데 다른 기기가 그보다 더 나간 단계까지 갔으면(내가 올린 값보다 큼)
-                // 이 팝업은 이미 지나간 단계 → 닫는다. 같은 값이면 누가 먼저 띄웠는지 알 수 없어 그대로 둔다.
+                // 이 팝업은 이미 지나간 단계 -> 닫는다. 같은 값이면 누가 먼저 띄웠는지 알 수 없어 그대로 둔다.
                 val pType = pendingPopupType
                 if (pType != null) {
                     val pendingValue = pendingPopupOverage + (if (pType == "hourly") hourlyLimit else dailyLimit)
@@ -2159,11 +2064,11 @@ class ShortCutAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            // 다른 기기에서 사용자가 답한(Stop/계속보기) 단계 — 이 기기에 같은 단계 미응답 팝업이 남아 있으면 닫는다.
+            // 다른 기기에서 사용자가 답한(Stop/계속보기) 단계 - 이 기기에 같은 단계 미응답 팝업이 남아 있으면 닫는다.
             // /violations 는 보내지 않는다 (실제로 누른 기기만 보내야 통계 ignoreCount 가 두 번 잡히지 않음).
             json.optJSONObject("lastAnsweredMilestone")?.let { m ->
                 val pType = pendingPopupType ?: return@let
-                // 같은 이유로 낡은 값(현재 도달 가능 단계보다 높음)은 무시 — 아침에 답한 60 이 오후의 20 팝업을 닫으면 안 됨
+                // 같은 이유로 낡은 값(현재 도달 가능 단계보다 높음)은 무시 - 아침에 답한 60 이 오후의 20 팝업을 닫으면 안 됨
                 val stageNow = if (pType == "hourly") hourlyStageNow else dailyStageNow
                 val at = json.optJSONObject("lastAnsweredMilestoneAt")?.optLong(pType, 0L) ?: 0L
                 val answered = if (pType == "hourly")
@@ -2177,9 +2082,9 @@ class ShortCutAccessibilityService : AccessibilityService() {
                     withContext(Dispatchers.Main) { dismissAllPopups() }
                 }
             }
-            // [팝업 따라가기] 다른 기기에 떠 있는데 아직 아무도 답하지 않은 팝업(shown > answered)은 이 기기에서도 띄운다.
-            //   안 그러면 팝업을 그대로 둔 채 기기만 바꿔서 다음 단계까지 계속 볼 수 있다 (통합 테스트 6번에서 확인).
-            //   어느 한쪽에서 답하면 answered 가 올라가 다른 쪽 팝업은 위 규칙으로 닫힌다. violation 은 답한 기기만 보낸다.
+            // 다른 기기에 떠 있는데 아직 아무도 답하지 않은 팝업(shown > answered)은 이 기기에서도 띄운다.
+            // 안 그러면 팝업을 그대로 둔 채 기기만 바꿔서 계속 볼 수 있다 (통합 테스트 6번).
+            // 한쪽에서 답하면 answered 가 올라가서 다른 쪽 팝업은 위 규칙으로 닫힌다. violation 은 답한 기기만 보낸다.
             if (pendingPopupType == null) {
                 val shown = json.optJSONObject("lastShownMilestone")
                 val ans = json.optJSONObject("lastAnsweredMilestone")
@@ -2211,7 +2116,7 @@ class ShortCutAccessibilityService : AccessibilityService() {
             lastHourlyCount = hourlyCount
             Log.d(TAG, "/sync 적용 ($reason) — daily=$dailyCount, hourly=$hourlyCount (다른 기기 $otherDevicesLastHour), 기기 ${deviceCount}대")
 
-            // 4) 한도 검사 — 쇼츠를 보는 중일 때만 (홈 화면 위에 팝업이 뜨면 안 되므로. 아니면 다음 스크롤 때 검사됨)
+            // 4) 한도 검사: 쇼츠를 보는 중일 때만 (홈 화면 위에 팝업이 뜨면 안 되므로. 아니면 다음 스크롤 때 검사됨)
             if (detectors.any { it.inShortsMode } && now >= stopUntilMs) {
                 checkLimits(hourlyCount, dailyCount)
             }
@@ -2226,14 +2131,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 1분 /sync 타이머 중지 — 쇼츠를 보지 않는 동안엔 /sync 를 부르지 않는다
+    // 1분 /sync 타이머 중지 - 쇼츠를 보지 않는 동안엔 /sync 를 부르지 않는다
     // (/sync 한 번마다 서버가 다른 기기에 FLUSH 푸시를 보내므로, 안 볼 때 돌면 상대 기기를 계속 깨운다)
     private fun stopSyncTimer(reason: String) {
         mainHandler.removeCallbacks(syncTimerRunnable)
         Log.d(TAG, "/sync 타이머 중지 — $reason")
     }
 
-    // 로그인/로그아웃 직후 앱이 호출 — 다음 스크롤을 기다리지 않고 이전 계정의 상태를 바로 비운다
+    // 로그인/로그아웃 직후 앱이 호출 - 다음 스크롤을 기다리지 않고 이전 계정의 상태를 바로 비운다
     fun notifyUserChanged() {
         serviceScope.launch {
             val userId = getSharedPreferences(PREFS, MODE_PRIVATE).getString("userId", "unknown") ?: "unknown"
@@ -2241,12 +2146,12 @@ class ShortCutAccessibilityService : AccessibilityService() {
         }
     }
 
-    // FCM COUNT_UPDATED 수신 시 ShortCutMessagingService 가 호출 — 서버 합계가 바뀌었으니 다시 받아 적용
+    // FCM COUNT_UPDATED 수신 시 ShortCutMessagingService 가 호출 - 서버 합계가 바뀌었으니 다시 받아 적용
     fun syncFromRemote() {
         serviceScope.launch { syncFromServer("FCM COUNT_UPDATED") }
     }
 
-    // 즉시 업로드 트리거(쇼츠 이탈 · 앱 전환 · Stop · 화면 꺼짐)용 — 아직 큐에 안 들어간 스크롤이 있을 때만 flush.
+    // 즉시 업로드 트리거(쇼츠 이탈, 앱 전환, Stop, 화면 꺼짐)용 - 아직 큐에 안 들어간 스크롤이 있을 때만 flush.
     // 다른 앱의 창 전환마다 불릴 수 있으므로, 보낼 게 없으면 코루틴도 띄우지 않고 바로 반환한다.
     // (10회/5분 트리거는 기존대로 flushBatch 를 직접 호출)
     private fun flushIfUnsent(reason: String) {
@@ -2256,14 +2161,14 @@ class ShortCutAccessibilityService : AccessibilityService() {
         flushBatch()
     }
 
-    // FCM FLUSH 수신 시 ShortCutMessagingService 가 호출 — 현재 배치 + 큐에 남은 실패분까지 바로 전송.
+    // FCM FLUSH 수신 시 ShortCutMessagingService 가 호출 - 현재 배치 + 큐에 남은 실패분까지 바로 전송.
     // 보낼 게 없으면 sendPendingUserLogs 가 아무 요청 없이 끝난다.
     fun flushFromRemote() {
         Log.d(TAG, "즉시 업로드 — FCM FLUSH")
         flushBatch()
     }
 
-    // 모든 popup view 제거 — variant 4 stacked 포함 전체 dismiss
+    // 모든 popup view 제거 - variant 4 stacked 포함 전체 dismiss
     private fun dismissAllPopups() {
         val copy = popupViews.toList()
         popupViews.clear()

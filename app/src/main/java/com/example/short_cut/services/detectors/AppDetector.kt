@@ -1,3 +1,5 @@
+// 쇼츠 검출기 공통
+// 앱별 검출기가 따르는 베이스 클래스와 검출 결과(Outcome).
 package com.example.short_cut.services.detectors
 
 import android.accessibilityservice.AccessibilityService
@@ -15,7 +17,7 @@ abstract class AppDetector(val packageName: String) {
 
     abstract fun onEvent(service: AccessibilityService, event: AccessibilityEvent): Outcome
 
-    // 사용자가 그 앱을 떠난 게 확인됐을 때 — 상태 리셋
+    // 사용자가 그 앱을 떠난 게 확인됐을 때 - 상태 리셋
     open fun onPackageLeft() {
         inShortsMode = false
     }
@@ -29,7 +31,7 @@ abstract class AppDetector(val packageName: String) {
     }
 }
 
-// ── AccessibilityService 헬퍼 ─────────────────────────────────
+// ---- AccessibilityService 헬퍼 ----
 // 활성 window 루트에서 viewId 매치 노드 개수
 fun AccessibilityService.countNodesById(viewId: String): Int {
     val root = rootInActiveWindow ?: return 0
@@ -57,7 +59,7 @@ fun AccessibilityService.isNodeVisibleInAnyWindow(viewId: String): Boolean {
 }
 
 // rootInActiveWindow 의 contentDescription 들 중 길이 5 초과 첫 N개로 만든 fingerprint
-// 영상 변경 검증용 — 같은 영상에서 노드 재구성될 때 같은 fingerprint 가 나와 false positive 방지
+// 영상 변경 검증용: 같은 영상에서 노드 재구성될 때 같은 fingerprint 가 나와 false positive 방지
 fun AccessibilityService.getContentFingerprint(limit: Int = 5): String {
     val root = rootInActiveWindow ?: return ""
     return try {

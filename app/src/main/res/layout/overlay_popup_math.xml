@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 하드 모드 variant 6 — 수학 문제. choicesContainer 에 5개 선택지 동적 추가 -->
+<!-- 하드 모드 variant 6 - 수학 문제. choicesContainer 에 5개 선택지 동적 추가 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"

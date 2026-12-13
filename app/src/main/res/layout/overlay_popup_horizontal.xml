@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 하드 모드 variant 5 — 가로 스크롤 버튼 줄. 코드에서 buttonsContainer 에 20개 버튼 동적 추가 -->
+<!-- 하드 모드 variant 5 - 가로 스크롤 버튼 줄. 코드에서 buttonsContainer 에 20개 버튼 동적 추가 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
